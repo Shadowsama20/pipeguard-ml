@@ -34,3 +34,6 @@ jobs:
         run: |
           python -I -m unittest discover -v -s "$GITHUB_WORKSPACE/tests"
           pipeguard --help
+      - name: Run leakage benchmark regression gate
+        working-directory: ${{ runner.temp }}
+        run: python -I "$GITHUB_WORKSPACE/benchmarks/run.py" --check

@@ -21,6 +21,12 @@ STATELESS_PREPROCESSORS = {"Binarizer", "FunctionTransformer", "Normalizer"}
 CV_FUNCTIONS = {"cross_val_score", "cross_validate", "cross_val_predict"}
 CV_SEARCHES = {"sklearn.model_selection.GridSearchCV", "sklearn.model_selection.RandomizedSearchCV"}
 FIT_METHODS = {"fit", "fit_transform", "partial_fit"}
+MAX_HELPER_DEPTH = 8
+# Restrict expansion to straightforward expressions, not arbitrary function bodies.
+HELPER_EXPRESSIONS = (
+    ast.Call, ast.Attribute, ast.Name, ast.Load, ast.Constant, ast.keyword,
+    ast.Subscript, ast.Slice, ast.Tuple, ast.List,
+)
 
 
 @dataclass(frozen=True, order=True)
@@ -53,6 +59,18 @@ class Analyzer(ast.NodeVisitor):
         self.fitted_inputs: dict[int, tuple[int, Value]] = {}
         self.cv_findings: dict[int, Diagnostic] = {}
         self.next_key = count()
+        self.module_bindings = self.bindings
+        self.module_statement = None
+        self.helpers: dict[int, tuple[ast.FunctionDef, ast.expr, int]] = {}
+        self.active_helpers: set[int] = set()
+
+    def visit_Module(self, node):
+        # Only directly declared module-level functions are eligible; nested
+        # functions, methods, and conditional definitions may have other scopes.
+        for statement in node.body:
+            self.module_statement = statement
+            self.visit(statement)
+        self.module_statement = None
 
     def value(self, parts=(), *, partitions=(), qualified="", preprocessor=False,
               statistics=(), items=()):
@@ -127,7 +145,65 @@ class Analyzer(ast.NodeVisitor):
             self.visit(statement)
         self.bindings, self.fits = outer_bindings, outer_fits
         self.fitted_inputs = outer_fitted_inputs
-        self.bindings[node.name] = self.value()
+        binding = self.value()
+        self.bindings[node.name] = binding
+        if isinstance(node, ast.FunctionDef) and node is self.module_statement:
+            expression = self.helper_expression(node)
+            if expression is not None:
+                self.helpers[binding.key] = (node, expression, self.cell)
+
+    @staticmethod
+    def helper_expression(node):
+        args = node.args
+        if (node.decorator_list or args.defaults or any(x is not None for x in args.kw_defaults)
+                or args.vararg or args.kwarg):
+            return None
+        body = node.body
+        if (body and isinstance(body[0], ast.Expr)
+                and isinstance(body[0].value, ast.Constant)
+                and isinstance(body[0].value.value, str)):
+            body = body[1:]
+        if len(body) != 1 or not isinstance(body[0], ast.Return):
+            return None
+        expression = body[0].value
+        if expression is None or not all(isinstance(n, HELPER_EXPRESSIONS)
+                                         for n in ast.walk(expression)):
+            return None
+        # Avoid expansions containing unpacked keywords or explicit in-place mutation.
+        if any(isinstance(n, ast.keyword) and (n.arg is None or n.arg == "inplace")
+               for n in ast.walk(expression)):
+            return None
+        return expression
+
+    def call_helper(self, callee, call, args, keywords):
+        """Evaluate a simple return expression with call-site argument lineage."""
+        if (callee.key not in self.helpers or callee.key in self.active_helpers
+                or len(self.active_helpers) >= MAX_HELPER_DEPTH):
+            return None
+        if any(isinstance(arg, ast.Starred) for arg in call.args) or None in keywords:
+            return None
+        definition, expression, cell = self.helpers[callee.key]
+        params = definition.args
+        positional = [*params.posonlyargs, *params.args]
+        if len(args) > len(positional):
+            return None
+        bound = {param.arg: value for param, value in zip(positional, args)}
+        named = {param.arg for param in (*params.args, *params.kwonlyargs)}
+        for name, value in keywords.items():
+            if name not in named or name in bound:
+                return None
+            bound[name] = value
+        if len(bound) != len(positional) + len(params.kwonlyargs):
+            return None
+        saved_bindings, saved_cell = self.bindings, self.cell
+        self.bindings = {**self.module_bindings, **bound}
+        self.cell = cell
+        self.active_helpers.add(callee.key)
+        try:
+            return self.expression(expression)
+        finally:
+            self.active_helpers.remove(callee.key)
+            self.bindings, self.cell = saved_bindings, saved_cell
 
     visit_AsyncFunctionDef = visit_FunctionDef
 
@@ -179,12 +255,17 @@ class Analyzer(ast.NodeVisitor):
     def call(self, node):
         method = node.func.attr if isinstance(node.func, ast.Attribute) else ""
         owner = self.expression(node.func.value) if method else None
+        callee = self.expression(node.func) if owner is None else None
         qualified = (f"{owner.qualified}.{method}" if owner.qualified else "") if owner else (
-            self.expression(node.func).qualified
+            callee.qualified
         )
         args = [self.expression(arg) for arg in node.args]
         keywords = {kw.arg: self.expression(kw.value) for kw in node.keywords}
         parts = [*args, *keywords.values()]
+        if isinstance(node.func, ast.Name):
+            result = self.call_helper(callee, node, args, keywords)
+            if result is not None:
+                return result
         if qualified == "sklearn.model_selection.train_test_split":
             return self.split(args)
         if qualified in self.index_splits:

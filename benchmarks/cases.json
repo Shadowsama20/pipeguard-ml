@@ -1,0 +1,701 @@
+[
+  {
+    "id": "scale_before",
+    "tier": "core",
+    "category": "PG001",
+    "rationale": "Full-data scaling reaches later split.",
+    "filename": "scale_before.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split\nX = S().fit_transform(X)\na, b = split(X)\n",
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 3,
+        "code": "PG001"
+      }
+    ]
+  },
+  {
+    "id": "impute_before",
+    "tier": "core",
+    "category": "PG001",
+    "rationale": "Learned imputation includes held-out rows.",
+    "filename": "impute_before.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split\nfrom sklearn.impute import SimpleImputer\nX = SimpleImputer().fit_transform(X)\na, b = split(X)\n",
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 4,
+        "code": "PG001"
+      }
+    ]
+  },
+  {
+    "id": "scale_function",
+    "tier": "core",
+    "category": "PG001",
+    "rationale": "Functional scaling learns on all rows.",
+    "filename": "scale_function.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split\nfrom sklearn.preprocessing import scale\nX = scale(X)\na, b = split(X)\n",
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 4,
+        "code": "PG001"
+      }
+    ]
+  },
+  {
+    "id": "named_transform",
+    "tier": "core",
+    "category": "PG001",
+    "rationale": "Named fitted scaler transforms full dataset.",
+    "filename": "named_transform.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split\ns = S().fit(X)\nX = s.transform(X)\na, b = split(X)\n",
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 3,
+        "code": "PG001"
+      }
+    ]
+  },
+  {
+    "id": "group_before",
+    "tier": "core",
+    "category": "PG001",
+    "rationale": "Full-data fit precedes configured star holdout.",
+    "filename": "group_before.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split\nfrom src.splitting import group_split as holdout\nX = S().fit_transform(X)\na, b = holdout(X, y, groups)\n",
+    "index_splits": [
+      "src.splitting.group_split"
+    ],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 4,
+        "code": "PG001"
+      }
+    ]
+  },
+  {
+    "id": "group_keyword",
+    "tier": "core",
+    "category": "PG001",
+    "rationale": "Configured helper takes X by keyword.",
+    "filename": "group_keyword.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split\nfrom src.splitting import group_split as holdout\nX = S().fit_transform(X)\na, b = holdout(X=X, y=y, groups=g)\n",
+    "index_splits": [
+      "src.splitting.group_split"
+    ],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 4,
+        "code": "PG001"
+      }
+    ]
+  },
+  {
+    "id": "fit_test",
+    "tier": "core",
+    "category": "PG002",
+    "rationale": "Fitting on held-out features leaks test statistics.",
+    "filename": "fit_test.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split\na, b = split(X)\nS().fit(b)\n",
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 4,
+        "code": "PG002"
+      }
+    ]
+  },
+  {
+    "id": "group_test",
+    "tier": "core",
+    "category": "PG002",
+    "rationale": "Fitting indexed test rows learns holdout statistics.",
+    "filename": "group_test.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split\nfrom src.splitting import group_split as holdout\na, b = holdout(X, y, groups)\nS().fit(X.iloc[b].copy())\n",
+    "index_splits": [
+      "src.splitting.group_split"
+    ],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 5,
+        "code": "PG002"
+      }
+    ]
+  },
+  {
+    "id": "partial_test",
+    "tier": "core",
+    "category": "PG002",
+    "rationale": "Partial fit on held-out data is also fitting.",
+    "filename": "partial_test.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split\na, b = split(X)\ns = S().fit(a)\ns.partial_fit(b)\n",
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 5,
+        "code": "PG002"
+      }
+    ]
+  },
+  {
+    "id": "median",
+    "tier": "core",
+    "category": "PG003",
+    "rationale": "Median imputation uses all rows before split.",
+    "filename": "median.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split\nX = df.fillna(df.median())\na, b = split(X)\n",
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 3,
+        "code": "PG003"
+      }
+    ]
+  },
+  {
+    "id": "mean_std",
+    "tier": "core",
+    "category": "PG003",
+    "rationale": "Both mean and standard deviation use all rows; same-line same-rule sites collapse.",
+    "filename": "mean_std.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split\nX = (df - df.mean()) / df.std()\na, b = split(X)\n",
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 3,
+        "code": "PG003"
+      }
+    ]
+  },
+  {
+    "id": "median_group",
+    "tier": "core",
+    "category": "PG003",
+    "rationale": "Median imputation flows into grouped split.",
+    "filename": "median_group.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split\nfrom src.splitting import group_split as holdout\nX = df.fillna(df.median())\na, b = holdout(X, y, g)\n",
+    "index_splits": [
+      "src.splitting.group_split"
+    ],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 4,
+        "code": "PG003"
+      }
+    ]
+  },
+  {
+    "id": "cv_before",
+    "tier": "core",
+    "category": "PG004",
+    "rationale": "Scaling fitted before CV sees validation folds.",
+    "filename": "cv_before.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split\nfrom sklearn.model_selection import cross_val_score as cv\nX = S().fit_transform(X)\ncv(model, X, y)\n",
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 4,
+        "code": "PG004"
+      }
+    ]
+  },
+  {
+    "id": "grid_before",
+    "tier": "core",
+    "category": "PG004",
+    "rationale": "Grid search sees features fitted outside its folds.",
+    "filename": "grid_before.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split\nfrom sklearn.model_selection import GridSearchCV\nX = S().fit_transform(X)\nGridSearchCV(model, params).fit(X, y)\n",
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 4,
+        "code": "PG004"
+      }
+    ]
+  },
+  {
+    "id": "cv_train",
+    "tier": "core",
+    "category": "PG004",
+    "rationale": "Outer training partition still contains inner validation folds.",
+    "filename": "cv_train.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split\nfrom sklearn.model_selection import cross_val_score as cv\na, b = split(X)\nZ = S().fit_transform(a)\ncv(model, Z, labels)\n",
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 5,
+        "code": "PG004"
+      }
+    ]
+  },
+  {
+    "id": "two_rules",
+    "tier": "core",
+    "category": "mixed",
+    "rationale": "Two separate leaks occur before and after split.",
+    "filename": "two_rules.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split\nX = S().fit_transform(X)\na, b = split(X)\nS().fit(b)\n",
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 3,
+        "code": "PG001"
+      },
+      {
+        "cell": 0,
+        "line": 5,
+        "code": "PG002"
+      }
+    ]
+  },
+  {
+    "id": "safe_train",
+    "tier": "core",
+    "category": "clean",
+    "rationale": "Fit on training and transform holdout only.",
+    "filename": "safe_train.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split\na, b = split(X)\ns = S().fit(a)\nb = s.transform(b)\n",
+    "index_splits": [],
+    "expected": []
+  },
+  {
+    "id": "safe_group",
+    "tier": "core",
+    "category": "clean",
+    "rationale": "Star-disjoint indices; train-only fit.",
+    "filename": "safe_group.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split\nfrom src.splitting import group_split as holdout\na, b = holdout(X, y, g)\ns = S().fit(X.iloc[a])\nXtest = s.transform(X.iloc[b])\n",
+    "index_splits": [
+      "src.splitting.group_split"
+    ],
+    "expected": []
+  },
+  {
+    "id": "safe_pipeline",
+    "tier": "core",
+    "category": "clean",
+    "rationale": "CV fits preprocessing inside each fold.",
+    "filename": "safe_pipeline.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split\nfrom sklearn.model_selection import cross_val_score as cv\nfrom sklearn.pipeline import make_pipeline\ncv(make_pipeline(S(), model), X, y)\n",
+    "index_splits": [],
+    "expected": []
+  },
+  {
+    "id": "safe_reference",
+    "tier": "core",
+    "category": "clean",
+    "rationale": "Scaler fitted on an independent reference set.",
+    "filename": "safe_reference.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split\ns = S().fit(reference)\nX = s.transform(X)\na, b = split(X)\n",
+    "index_splits": [],
+    "expected": []
+  },
+  {
+    "id": "safe_rowwise",
+    "tier": "core",
+    "category": "clean",
+    "rationale": "Rowwise normalization does not learn across rows.",
+    "filename": "safe_rowwise.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split\nfrom sklearn.preprocessing import scale\nX = scale(X, axis=1)\na, b = split(X)\n",
+    "index_splits": [],
+    "expected": []
+  },
+  {
+    "id": "safe_row_mean",
+    "tier": "core",
+    "category": "clean",
+    "rationale": "Row-local mean uses only that row.",
+    "filename": "safe_row_mean.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split\nX = df.sub(df.mean(axis=1), axis=0)\na, b = split(X)\n",
+    "index_splits": [],
+    "expected": []
+  },
+  {
+    "id": "safe_unrelated",
+    "tier": "core",
+    "category": "clean",
+    "rationale": "Fit on unrelated data never reaches split.",
+    "filename": "safe_unrelated.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split\nS().fit(other)\na, b = split(X)\n",
+    "index_splits": [],
+    "expected": []
+  },
+  {
+    "id": "safe_stat_train",
+    "tier": "core",
+    "category": "clean",
+    "rationale": "Statistic is computed only on training rows.",
+    "filename": "safe_stat_train.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split\na, b = split(df)\nmed = a.median()\na = a.fillna(med)\nb = b.fillna(med)\n",
+    "index_splits": [],
+    "expected": []
+  },
+  {
+    "id": "safe_normalizer",
+    "tier": "core",
+    "category": "clean",
+    "rationale": "Stateless normalization does not learn across samples.",
+    "filename": "safe_normalizer.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split\nfrom sklearn.preprocessing import Normalizer\nX = Normalizer().fit_transform(X)\na, b = split(X)\n",
+    "index_splits": [],
+    "expected": []
+  },
+  {
+    "id": "helper_before",
+    "tier": "helper",
+    "category": "PG001",
+    "rationale": "One-return helper scales all features before split.",
+    "filename": "helper_before.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split\ndef prepare(data):\n    return S().fit_transform(data)\nX = prepare(X)\na, b = split(X)\n",
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 4,
+        "code": "PG001"
+      }
+    ]
+  },
+  {
+    "id": "helper_group",
+    "tier": "helper",
+    "category": "PG001",
+    "rationale": "Helper output reaches configured star split.",
+    "filename": "helper_group.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split\nfrom src.splitting import group_split as holdout\ndef prepare(data):\n    return S().fit_transform(data)\nX = prepare(data=X)\na, b = holdout(X, y, g)\n",
+    "index_splits": [
+      "src.splitting.group_split"
+    ],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 5,
+        "code": "PG001"
+      }
+    ]
+  },
+  {
+    "id": "helper_test",
+    "tier": "helper",
+    "category": "PG002",
+    "rationale": "Helper learns from test partition supplied by caller.",
+    "filename": "helper_test.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split\ndef prepare(data):\n    return S().fit_transform(data)\na, b = split(X)\nZ = prepare(b)\n",
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 4,
+        "code": "PG002"
+      }
+    ]
+  },
+  {
+    "id": "helper_stat",
+    "tier": "helper",
+    "category": "PG003",
+    "rationale": "Helper computes full-data median imputation.",
+    "filename": "helper_stat.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split\ndef impute(data):\n    return data.fillna(data.median())\nX = impute(df)\na, b = split(X)\n",
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 4,
+        "code": "PG003"
+      }
+    ]
+  },
+  {
+    "id": "helper_cv",
+    "tier": "helper",
+    "category": "PG004",
+    "rationale": "Helper hides preprocessing fitted before CV.",
+    "filename": "helper_cv.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split\nfrom sklearn.model_selection import cross_val_score as cv\ndef prepare(data):\n    return S().fit_transform(data)\ncv(model, prepare(X), y)\n",
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 5,
+        "code": "PG004"
+      }
+    ]
+  },
+  {
+    "id": "helper_chain",
+    "tier": "helper",
+    "category": "PG001",
+    "rationale": "Two simple wrappers hide one fitting operation.",
+    "filename": "helper_chain.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split\ndef scale(data):\n    return S().fit_transform(data)\ndef prepare(data):\n    return scale(data)\na, b = split(prepare(X))\n",
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 4,
+        "code": "PG001"
+      }
+    ]
+  },
+  {
+    "id": "helper_in_main",
+    "tier": "helper",
+    "category": "PG001",
+    "rationale": "A normal function calls a known module-level helper.",
+    "filename": "helper_in_main.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split\ndef prepare(data):\n    return S().fit_transform(data)\ndef main(X):\n    a, b = split(prepare(X))\n",
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 4,
+        "code": "PG001"
+      }
+    ]
+  },
+  {
+    "id": "helper_alias",
+    "tier": "helper",
+    "category": "PG001",
+    "rationale": "Alias refers to known simple helper.",
+    "filename": "helper_alias.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split\ndef prepare(data):\n    return S().fit_transform(data)\ntransform = prepare\na, b = split(transform(X))\n",
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 4,
+        "code": "PG001"
+      }
+    ]
+  },
+  {
+    "id": "safe_helper_train",
+    "tier": "helper",
+    "category": "clean",
+    "rationale": "Same helper called only on training partition.",
+    "filename": "safe_helper_train.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split\ndef prepare(data):\n    return S().fit_transform(data)\na, b = split(X)\nZ = prepare(a)\n",
+    "index_splits": [],
+    "expected": []
+  },
+  {
+    "id": "safe_helper_unrelated",
+    "tier": "helper",
+    "category": "clean",
+    "rationale": "Helper call on unrelated data does not reach split.",
+    "filename": "safe_helper_unrelated.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split\ndef prepare(data):\n    return S().fit_transform(data)\nZ = prepare(reference)\na, b = split(X)\n",
+    "index_splits": [],
+    "expected": []
+  },
+  {
+    "id": "safe_helper_shadow",
+    "tier": "helper",
+    "category": "clean",
+    "rationale": "Rebinding the helper name must not reuse old function.",
+    "filename": "safe_helper_shadow.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split\ndef prepare(data):\n    return S().fit_transform(data)\ndef prepare(data):\n    return data\na, b = split(prepare(X))\n",
+    "index_splits": [],
+    "expected": []
+  },
+  {
+    "id": "safe_helper_caller_shadow",
+    "tier": "helper",
+    "category": "PG001",
+    "rationale": "Caller-local alias shadowing must not change module-level helper imports.",
+    "filename": "safe_helper_caller_shadow.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split\ndef prepare(data):\n    return S().fit_transform(data)\ndef main(X):\n    S = other\n    a, b = split(prepare(X))\n",
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 4,
+        "code": "PG001"
+      }
+    ]
+  },
+  {
+    "id": "safe_helper_docstring",
+    "tier": "helper",
+    "category": "PG001",
+    "rationale": "Optional docstring does not hide helper return.",
+    "filename": "safe_helper_docstring.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split\ndef prepare(data):\n    \"\"\"Scale features.\"\"\"\n    return S().fit_transform(data)\na, b = split(prepare(X))\n",
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 5,
+        "code": "PG001"
+      }
+    ]
+  },
+  {
+    "id": "safe_helper_row",
+    "tier": "helper",
+    "category": "clean",
+    "rationale": "Rowwise statistic helper is not leakage.",
+    "filename": "safe_helper_row.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split\ndef center(data):\n    return data.sub(data.mean(axis=1), axis=0)\na, b = split(center(df))\n",
+    "index_splits": [],
+    "expected": []
+  },
+  {
+    "id": "safe_helper_recursive",
+    "tier": "helper",
+    "category": "clean",
+    "rationale": "Uncalled recursive helper; analysis must terminate.",
+    "filename": "safe_helper_recursive.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split\ndef recurse(data):\n    return recurse(data)\na, b = split(X)\n",
+    "index_splits": [],
+    "expected": []
+  },
+  {
+    "id": "safe_helper_decorated",
+    "tier": "helper",
+    "category": "clean",
+    "rationale": "Decorator changes function semantics; do not inline it.",
+    "filename": "safe_helper_decorated.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split\n@replace_with_identity\ndef prepare(data):\n    return S().fit_transform(data)\na, b = split(prepare(X))\n",
+    "index_splits": [],
+    "expected": []
+  },
+  {
+    "id": "challenge_multistatement",
+    "tier": "challenge",
+    "category": "PG001",
+    "rationale": "Multi-statement helper hides preprocessing.",
+    "filename": "challenge_multistatement.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split\ndef prepare(data):\n    scaler = S()\n    return scaler.fit_transform(data)\na, b = split(prepare(X))\n",
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 5,
+        "code": "PG001"
+      }
+    ]
+  },
+  {
+    "id": "challenge_calibration",
+    "tier": "challenge",
+    "category": "PG004",
+    "rationale": "Cross-validated calibration receives pre-fitted features.",
+    "filename": "challenge_calibration.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split\nfrom sklearn.calibration import CalibratedClassifierCV\nX = S().fit_transform(X)\nCalibratedClassifierCV(model, cv=5).fit(X, y)\n",
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 4,
+        "code": "PG004"
+      }
+    ]
+  },
+  {
+    "id": "challenge_pandas_cv",
+    "tier": "challenge",
+    "category": "PG004",
+    "rationale": "Pandas imputation before CV learns validation fold statistics (outside current PG004 scope).",
+    "filename": "challenge_pandas_cv.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split\nfrom sklearn.model_selection import cross_val_score as cv\nX = df.fillna(df.median())\ncv(model, X, y)\n",
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 4,
+        "code": "PG004"
+      }
+    ]
+  },
+  {
+    "id": "challenge_custom_split",
+    "tier": "challenge",
+    "category": "PG001",
+    "rationale": "Unconfigured index splitter returns train/test indices; caller has not provided required configuration.",
+    "filename": "challenge_custom_split.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split\nfrom src.splitting import group_split as holdout\nX = S().fit_transform(X)\na, b = holdout(X, y, g)\n",
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 4,
+        "code": "PG001"
+      }
+    ]
+  },
+  {
+    "id": "challenge_discarded_fit",
+    "tier": "challenge",
+    "category": "clean",
+    "rationale": "Fit is discarded without any effect on split or model; conservative warning is a false positive.",
+    "filename": "challenge_discarded_fit.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split\ns = S().fit(X)\na, b = split(X)\nmodel.fit(a, labels)\n",
+    "index_splits": [],
+    "expected": []
+  },
+  {
+    "id": "notebook_direct",
+    "tier": "core",
+    "category": "PG001",
+    "rationale": "Physical cell numbering including markdown.",
+    "filename": "notebook_direct.ipynb",
+    "source": "{\n  \"cells\": [\n    {\n      \"cell_type\": \"markdown\",\n      \"source\": \"notes\"\n    },\n    {\n      \"cell_type\": \"code\",\n      \"source\": \"from sklearn.preprocessing import StandardScaler as S\\nfrom sklearn.model_selection import train_test_split as split\\n\"\n    },\n    {\n      \"cell_type\": \"code\",\n      \"source\": \"%matplotlib inline\\nX = S().fit_transform(X)\"\n    },\n    {\n      \"cell_type\": \"code\",\n      \"source\": \"a, b = split(X)\"\n    }\n  ]\n}\n",
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 3,
+        "line": 2,
+        "code": "PG001"
+      }
+    ]
+  },
+  {
+    "id": "notebook_helper",
+    "tier": "helper",
+    "category": "PG001",
+    "rationale": "Helper finding belongs to its definition cell, not the caller.",
+    "filename": "notebook_helper.ipynb",
+    "source": "{\n  \"cells\": [\n    {\n      \"cell_type\": \"code\",\n      \"source\": \"from sklearn.preprocessing import StandardScaler as S\\nfrom sklearn.model_selection import train_test_split as split\\n\"\n    },\n    {\n      \"cell_type\": \"markdown\",\n      \"source\": \"notes\"\n    },\n    {\n      \"cell_type\": \"code\",\n      \"source\": \"def prepare(data):\\n    return S().fit_transform(data)\"\n    },\n    {\n      \"cell_type\": \"code\",\n      \"source\": \"a, b = split(prepare(X))\"\n    }\n  ]\n}\n",
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 3,
+        "line": 2,
+        "code": "PG001"
+      }
+    ]
+  },
+  {
+    "id": "notebook_safe",
+    "tier": "helper",
+    "category": "clean",
+    "rationale": "Helper used only on training data in later cell.",
+    "filename": "notebook_safe.ipynb",
+    "source": "{\n  \"cells\": [\n    {\n      \"cell_type\": \"code\",\n      \"source\": \"from sklearn.preprocessing import StandardScaler as S\\nfrom sklearn.model_selection import train_test_split as split\\n\"\n    },\n    {\n      \"cell_type\": \"code\",\n      \"source\": \"def prepare(data):\\n    return S().fit_transform(data)\"\n    },\n    {\n      \"cell_type\": \"code\",\n      \"source\": \"a, b = split(X)\\nZ = prepare(a)\"\n    }\n  ]\n}\n",
+    "index_splits": [],
+    "expected": []
+  }
+]
