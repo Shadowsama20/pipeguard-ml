@@ -1,5 +1,9 @@
 # Pipeguard controlled leakage benchmark (v1)
 
+This document records the original Phase 1 experiment. The frozen corpus remains
+unchanged. See [Phase 2](PHASE2.md) for subsequent measured results and the current
+stricter CI gate.
+
 ## Research question
 
 Does bounded, same-module helper expansion recover leakage that local analysis
@@ -28,7 +32,7 @@ misses, without introducing regressions on existing supported patterns?
 - Timing: median wall-clock time across repeated in-process scans of the complete
   frozen corpus, including file reads and AST parsing, excluding fixture creation
   and Python process startup. This is a local microbenchmark, not a latency promise.
-- `--check` requires exact matches for all 44 core/helper cases. Five challenge
+- At the Phase 1 revision, `--check` required exact matches for all 44 core/helper cases. Five challenge
   cases remain visible in all metrics and mismatches but are not CI-blocking.
   Expand and re-review the corpus before broadening the gate.
 
@@ -76,7 +80,7 @@ This result is an engineering development benchmark; do not present the 92.06% F
 as independently validated real-world accuracy or compare it directly with scores
 from different corpora.
 
-## Remaining failures
+## Remaining failures at the Phase 1 revision
 
 - Multi-statement preprocessing helpers (PG001).
 - `CalibratedClassifierCV` receiving already-fitted features (PG004).
