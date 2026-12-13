@@ -77,6 +77,42 @@ pipeguard --index-split src.splitting.group_split src/train.py
 
 Use `--index-split` for an imported helper that takes features as its first positional argument or as `X=` and returns `(train_indices, test_indices)`. The original Kepler training script scanned clean. Adding a full-data scaler fit immediately before `group_split` in a temporary copy produced PG001. Fitting the scaler on `X_train_raw` after the split cleared the finding. [Kepler training script](https://github.com/Shadowsama20/Exoplanet-Transit-Classifier/blob/main/src/train.py)
 
+## Simple preprocessing helpers
+
+Pipeguard can follow direct calls to simple same-module helpers, including aliases
+and explicit positional or keyword arguments. For example:
+
+```python
+from sklearn.preprocessing import StandardScaler
+from sklearn.model_selection import train_test_split
+
+def prepare(data):
+    return StandardScaler().fit_transform(data)
+
+X_train, X_test = train_test_split(prepare(X))  # PG001 in prepare()
+```
+
+The same helper used only on the training partition is allowed. Findings point
+at the operation in the helper definition, including its original notebook cell.
+Expansion is limited to directly declared, undecorated synchronous functions with
+one return expression (an optional docstring is allowed), required parameters,
+and supported expression forms. Recursive calls and chains beyond eight active
+helper calls fall back to local analysis. General helper side effects, multi-statement
+bodies, dynamic dispatch, defaults, unpacked arguments, forward definitions and
+imports across files are not resolved.
+
+## Reproducible benchmark
+
+The [benchmark](benchmarks/README.md) contains labelled positive and negative
+cases for all four rules, plus unsupported challenge cases. With Pipeguard installed:
+
+```sh
+python benchmarks/run.py --check --output benchmark-results.json
+```
+
+The CI gate requires exact results for the supported core and helper cases; known
+challenge failures are reported separately, not suppressed from the overall metrics.
+
 ## Analysis scope
 
-Pipeguard recognizes explicit scikit-learn imports, common preprocessing modules, simple aliases, `train_test_split`, and configured index-split helpers. It analyzes notebooks in saved cell order and skips common IPython line magics and non-Python cell magics. Its checks use local data flow and source order. Dynamic calls, unconfigured custom splitters, general data flow across helper calls, and notebook execution history are outside its model. The pandas rule matches method names and can also report statistics from pandas-like objects. Review findings in context.
+Pipeguard recognizes explicit scikit-learn imports, common preprocessing modules, simple aliases, `train_test_split`, and configured index-split helpers. It analyzes notebooks in saved cell order and skips common IPython line magics and non-Python cell magics. Its checks use local data flow, bounded simple-helper expansion and source order. Dynamic calls, unconfigured custom splitters, general interprocedural and cross-file analysis, and notebook execution history are outside its model. The pandas rule matches method names and can also report statistics from pandas-like objects. Review findings in context.
