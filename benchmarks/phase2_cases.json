@@ -1,0 +1,381 @@
+[
+  {
+    "id": "assign_chain_before",
+    "tier": "phase2",
+    "filename": "assign_chain_before.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split, cross_val_score as cv\ndef preprocess(x):\n    s = S()\n    z = s.fit_transform(x)\n    return z.copy()\na, b = split(preprocess(X))\n",
+    "expected": [
+      {
+        "cell": 0,
+        "line": 5,
+        "code": "PG001"
+      }
+    ],
+    "index_splits": [],
+    "rationale": "A learned transformation flows through local assignments into a split."
+  },
+  {
+    "id": "named_fit_inside_helper",
+    "tier": "phase2",
+    "filename": "named_fit_inside_helper.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split, cross_val_score as cv\ndef preprocess(x):\n    s = S().fit(x)\n    return s.transform(x)\na, b = split(preprocess(X))\n",
+    "expected": [
+      {
+        "cell": 0,
+        "line": 4,
+        "code": "PG001"
+      }
+    ],
+    "index_splits": [],
+    "rationale": "A fitted estimator flows through a helper-local name."
+  },
+  {
+    "id": "assignment_train_only",
+    "tier": "phase2",
+    "filename": "assignment_train_only.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split, cross_val_score as cv\ndef preprocess(x):\n    s = S()\n    z = s.fit_transform(x)\n    return z\na, b = split(X)\nZ = preprocess(a)\n",
+    "expected": [],
+    "index_splits": [],
+    "rationale": "Only training rows are fitted."
+  },
+  {
+    "id": "assignment_held_out",
+    "tier": "phase2",
+    "filename": "assignment_held_out.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split, cross_val_score as cv\ndef preprocess(x):\n    s = S()\n    z = s.fit_transform(x)\n    return z\na, b = split(X)\nZ = preprocess(b)\n",
+    "expected": [
+      {
+        "cell": 0,
+        "line": 5,
+        "code": "PG002"
+      }
+    ],
+    "index_splits": [],
+    "rationale": "A helper fits the held-out rows."
+  },
+  {
+    "id": "assignment_cv",
+    "tier": "phase2",
+    "filename": "assignment_cv.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split, cross_val_score as cv\ndef preprocess(x):\n    s = S()\n    z = s.fit_transform(x)\n    return z\ncv(model, preprocess(X), y)\n",
+    "expected": [
+      {
+        "cell": 0,
+        "line": 5,
+        "code": "PG004"
+      }
+    ],
+    "index_splits": [],
+    "rationale": "The helper learns on all cross-validation rows."
+  },
+  {
+    "id": "helper_local_shadow",
+    "tier": "phase2",
+    "filename": "helper_local_shadow.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split, cross_val_score as cv\ns = S()\ndef prepare(x):\n    s = identity\n    return s.fit_transform(x)\na, b = split(prepare(X))\n",
+    "expected": [],
+    "index_splits": [],
+    "rationale": "Local rebinding hides a global scaler; do not infer sklearn type."
+  },
+  {
+    "id": "helper_discarded_fit",
+    "tier": "phase2",
+    "filename": "helper_discarded_fit.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split, cross_val_score as cv\ndef prepare(x):\n    s = S().fit(x)\n    return x\na, b = split(prepare(X))\n",
+    "expected": [],
+    "index_splits": [],
+    "rationale": "A fitted object never reaches the split or transforms."
+  },
+  {
+    "id": "fit_then_split_then_transform",
+    "tier": "phase2",
+    "filename": "fit_then_split_then_transform.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split, cross_val_score as cv\ns = S().fit(X)\na, b = split(X)\nZ = s.transform(b)\n",
+    "expected": [
+      {
+        "cell": 0,
+        "line": 3,
+        "code": "PG001"
+      }
+    ],
+    "index_splits": [],
+    "rationale": "A previously learned full-data scaler transforms the held-out partition."
+  },
+  {
+    "id": "fit_then_split_train_transform",
+    "tier": "phase2",
+    "filename": "fit_then_split_train_transform.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split, cross_val_score as cv\ns = S().fit(X)\na, b = split(X)\nZ = s.transform(a)\n",
+    "expected": [
+      {
+        "cell": 0,
+        "line": 3,
+        "code": "PG001"
+      }
+    ],
+    "index_splits": [],
+    "rationale": "Training features use preprocessing learned from held-out rows."
+  },
+  {
+    "id": "refit_before_use",
+    "tier": "phase2",
+    "filename": "refit_before_use.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split, cross_val_score as cv\ns = S().fit(X)\na, b = split(X)\ns.fit(a)\nZ = s.transform(b)\n",
+    "expected": [],
+    "index_splits": [],
+    "rationale": "Full-data fit is discarded by a replacement fit on training rows."
+  },
+  {
+    "id": "discarded_named_fit_transform",
+    "tier": "phase2",
+    "filename": "discarded_named_fit_transform.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split, cross_val_score as cv\ns = S()\nunused = s.fit_transform(X)\na, b = split(X)\nmodel.fit(a, y)\n",
+    "expected": [],
+    "index_splits": [],
+    "rationale": "Neither transformed array nor retained fitted state reaches evaluation."
+  },
+  {
+    "id": "reference_then_transform",
+    "tier": "phase2",
+    "filename": "reference_then_transform.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split, cross_val_score as cv\ns = S().fit(reference)\na, b = split(X)\nZ = s.transform(b)\n",
+    "expected": [],
+    "index_splits": [],
+    "rationale": "Independent reference data do not share split ancestry."
+  },
+  {
+    "id": "grouped_fit_used",
+    "tier": "phase2",
+    "filename": "grouped_fit_used.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split, cross_val_score as cv\nfrom src.splitting import group_split as holdout\ns = S().fit(X)\na, b = holdout(X, y, g)\nZ = s.transform(X.iloc[b])\n",
+    "expected": [
+      {
+        "cell": 0,
+        "line": 4,
+        "code": "PG001"
+      }
+    ],
+    "index_splits": [
+      "src.splitting.group_split"
+    ],
+    "rationale": "A configured index split retains feature ancestry."
+  },
+  {
+    "id": "grouped_refit",
+    "tier": "phase2",
+    "filename": "grouped_refit.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split, cross_val_score as cv\nfrom src.splitting import group_split as holdout\ns = S().fit(X)\na, b = holdout(X, y, g)\ns.fit(X.iloc[a])\nZ = s.transform(X.iloc[b])\n",
+    "expected": [],
+    "index_splits": [
+      "src.splitting.group_split"
+    ],
+    "rationale": "Refitting on grouped training rows clears the full-data fit."
+  },
+  {
+    "id": "calibration_alias",
+    "tier": "phase2",
+    "filename": "calibration_alias.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split, cross_val_score as cv\nfrom sklearn.calibration import CalibratedClassifierCV as Cal\ns = S().fit(X)\nZ = s.transform(X)\ncal = Cal(estimator=model, cv=3)\ncal.fit(X=Z, y=y)\n",
+    "expected": [
+      {
+        "cell": 0,
+        "line": 4,
+        "code": "PG004"
+      }
+    ],
+    "index_splits": [],
+    "rationale": "Named calibrator receives already learned features."
+  },
+  {
+    "id": "calibration_pipeline",
+    "tier": "phase2",
+    "filename": "calibration_pipeline.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split, cross_val_score as cv\nfrom sklearn.calibration import CalibratedClassifierCV as Cal\nfrom sklearn.pipeline import make_pipeline\nCal(make_pipeline(S(), model), cv=3).fit(X, y)\n",
+    "expected": [],
+    "index_splits": [],
+    "rationale": "Preprocessing is fitted inside the calibration folds."
+  },
+  {
+    "id": "calibration_prefit",
+    "tier": "phase2",
+    "filename": "calibration_prefit.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split, cross_val_score as cv\nfrom sklearn.calibration import CalibratedClassifierCV as Cal\nZ = S().fit_transform(calibration_X)\nCal(prefitted_model, cv=\"prefit\").fit(Z, calibration_y)\n",
+    "expected": [],
+    "index_splits": [],
+    "rationale": "Historical prefit mode does not perform CV; other leakage risks are not evaluated here."
+  },
+  {
+    "id": "calibration_frozen",
+    "tier": "phase2",
+    "filename": "calibration_frozen.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split, cross_val_score as cv\nfrom sklearn.calibration import CalibratedClassifierCV as Cal\nfrom sklearn.frozen import FrozenEstimator as Frozen\nZ = S().fit_transform(calibration_X)\nfixed = Frozen(prefitted_model)\nCal(estimator=fixed).fit(Z, calibration_y)\n",
+    "expected": [],
+    "index_splits": [],
+    "rationale": "FrozenEstimator mode is not ordinary cross-validated fitting."
+  },
+  {
+    "id": "pandas_train_cv",
+    "tier": "phase2",
+    "filename": "pandas_train_cv.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split, cross_val_score as cv\na, b = split(df)\nmed = a.median()\nZ = a.fillna(med)\ncv(model, Z, y)\n",
+    "expected": [
+      {
+        "cell": 0,
+        "line": 4,
+        "code": "PG004"
+      }
+    ],
+    "index_splits": [],
+    "rationale": "Training-only statistics can still leak across inner CV folds."
+  },
+  {
+    "id": "pandas_arithmetic_cv",
+    "tier": "phase2",
+    "filename": "pandas_arithmetic_cv.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split, cross_val_score as cv\nZ = (df - df.mean()) / df.std()\ncv(model, Z, y)\n",
+    "expected": [
+      {
+        "cell": 0,
+        "line": 3,
+        "code": "PG004"
+      }
+    ],
+    "index_splits": [],
+    "rationale": "Feature standardization uses all CV rows; same rule/line deduplicated."
+  },
+  {
+    "id": "pandas_arithmetic_two_lines",
+    "tier": "phase2",
+    "filename": "pandas_arithmetic_two_lines.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split, cross_val_score as cv\nmu = df.mean()\nsigma = df.std()\nZ = (df - mu) / sigma\ncv(model, Z, y)\n",
+    "expected": [
+      {
+        "cell": 0,
+        "line": 3,
+        "code": "PG004"
+      },
+      {
+        "cell": 0,
+        "line": 4,
+        "code": "PG004"
+      }
+    ],
+    "index_splits": [],
+    "rationale": "Distinct learned-statistic locations both reach CV."
+  },
+  {
+    "id": "pandas_rowwise",
+    "tier": "phase2",
+    "filename": "pandas_rowwise.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split, cross_val_score as cv\nZ = df.sub(df.mean(axis=1), axis=0)\ncv(model, Z, y)\n",
+    "expected": [],
+    "index_splits": [],
+    "rationale": "Each row uses only its own values."
+  },
+  {
+    "id": "pandas_reference",
+    "tier": "phase2",
+    "filename": "pandas_reference.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split, cross_val_score as cv\nmed = reference.median()\nZ = df.fillna(med)\ncv(model, Z, y)\n",
+    "expected": [],
+    "index_splits": [],
+    "rationale": "Independent reference statistics are not computed from CV rows."
+  },
+  {
+    "id": "pandas_unused",
+    "tier": "phase2",
+    "filename": "pandas_unused.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split, cross_val_score as cv\nmed = df.median()\ncv(model, df, y)\n",
+    "expected": [],
+    "index_splits": [],
+    "rationale": "Statistic is calculated but not applied to CV features."
+  },
+  {
+    "id": "pandas_inplace_cv",
+    "tier": "phase2",
+    "filename": "pandas_inplace_cv.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split, cross_val_score as cv\ndf.fillna(df.median(), inplace=True)\ncv(model, df, y)\n",
+    "expected": [
+      {
+        "cell": 0,
+        "line": 3,
+        "code": "PG004"
+      }
+    ],
+    "index_splits": [],
+    "rationale": "The in-place operation updates feature lineage."
+  },
+  {
+    "id": "pandas_alias_cv",
+    "tier": "phase2",
+    "filename": "pandas_alias_cv.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split, cross_val_score as cv\ncopy = df.copy()\nmed = df.median()\nZ = copy.fillna(med)\ncv(model, Z, y)\n",
+    "expected": [
+      {
+        "cell": 0,
+        "line": 4,
+        "code": "PG004"
+      }
+    ],
+    "index_splits": [],
+    "rationale": "Related frame and statistic retain explicit source ancestry."
+  },
+  {
+    "id": "pandas_calibration_cv",
+    "tier": "phase2",
+    "filename": "pandas_calibration_cv.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split, cross_val_score as cv\nfrom sklearn.calibration import CalibratedClassifierCV as Cal\nZ = df.fillna(df.median())\nCal(model, cv=4).fit(Z, y)\n",
+    "expected": [
+      {
+        "cell": 0,
+        "line": 4,
+        "code": "PG004"
+      }
+    ],
+    "index_splits": [],
+    "rationale": "Pandas statistics reach cross-validated calibration."
+  },
+  {
+    "id": "custom_configured",
+    "tier": "phase2",
+    "filename": "custom_configured.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split, cross_val_score as cv\nfrom project.validation import partition as part\nZ = S().fit_transform(X)\na, b = part(Z, y, groups)\n",
+    "expected": [
+      {
+        "cell": 0,
+        "line": 4,
+        "code": "PG001"
+      }
+    ],
+    "index_splits": [
+      "project.validation.partition"
+    ],
+    "rationale": "An explicitly configured arbitrary helper is recognized."
+  },
+  {
+    "id": "custom_unrelated",
+    "tier": "phase2",
+    "filename": "custom_unrelated.py",
+    "source": "from sklearn.preprocessing import StandardScaler as S\nfrom sklearn.model_selection import train_test_split as split, cross_val_score as cv\nfrom project.validation import partition as part\ns = S().fit(reference)\na, b = part(X, y, groups)\n",
+    "expected": [],
+    "index_splits": [
+      "project.validation.partition"
+    ],
+    "rationale": "Configured split does not trigger unrelated fit."
+  },
+  {
+    "id": "notebook_assignments",
+    "tier": "phase2",
+    "filename": "notebook_assignments.ipynb",
+    "source": "{\"cells\": [{\"cell_type\": \"code\", \"source\": \"from sklearn.preprocessing import StandardScaler as S\\nfrom sklearn.model_selection import train_test_split as split, cross_val_score as cv\\n\"}, {\"cell_type\": \"markdown\", \"source\": \"Notes\"}, {\"cell_type\": \"code\", \"source\": \"def prepare(x):\\n    s = S()\\n    return s.fit_transform(x)\"}, {\"cell_type\": \"code\", \"source\": \"a, b = split(prepare(X))\"}]}",
+    "expected": [
+      {
+        "cell": 3,
+        "line": 3,
+        "code": "PG001"
+      }
+    ],
+    "index_splits": [],
+    "rationale": "Finding retains the original helper definition cell."
+  }
+]

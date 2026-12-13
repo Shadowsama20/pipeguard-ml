@@ -11,6 +11,18 @@ from tempfile import TemporaryDirectory
 from time import perf_counter
 
 RULES = ('PG001', 'PG002', 'PG003', 'PG004')
+FROZEN_CORPUS_SHA256 = 'ef57ee9be35b0107037344aeed14bc154a656c01618551e994d10805c0093657'
+
+
+def known_gap(result, row):
+    # The original fixture contains only an opaque import: its contract cannot
+    # be derived from its name. Keep the scientific label and score unchanged.
+    # Permit only this exact existing miss on the frozen v1 corpus.
+    return (result['corpus_sha256'] == FROZEN_CORPUS_SHA256
+            and row['id'] == 'challenge_custom_split'
+            and row['tier'] == 'challenge'
+            and row['expected'] == [(0, 4, 'PG001')]
+            and not row['actual'])
 
 
 def score(rows):
@@ -73,7 +85,9 @@ def main():
     parser.add_argument('--corpus', type=Path, default=Path(__file__).with_name('cases.json'))
     parser.add_argument('--repeat', type=int, default=5)
     parser.add_argument('--output', type=Path)
-    parser.add_argument('--check', action='store_true', help='Fail if a core or helper case has unexpected findings; challenge gaps are reported but not gated.')
+    gates = parser.add_mutually_exclusive_group()
+    gates.add_argument('--check', action='store_true', help='Require exact results except the documented opaque-import gap in the frozen corpus.')
+    gates.add_argument('--strict', action='store_true', help='Require an exact result for every case, including known gaps.')
     args=parser.parse_args()
     if args.repeat < 1:
         parser.error('--repeat must be positive')
@@ -85,7 +99,9 @@ def main():
     for row in result['rows']:
         if row['expected'] != row['actual']:
             print(f"{row['tier']} {row['id']}: expected {row['expected']}, got {row['actual']}",file=sys.stderr)
-    return int(args.check and any(r['tier'] in {'core','helper'} and r['actual']!=r['expected'] for r in result['rows']))
+    mismatches = [r for r in result['rows'] if r['expected'] != r['actual']]
+    return int((args.strict and bool(mismatches)) or
+               (args.check and any(not known_gap(result, r) for r in mismatches)))
 
 
 if __name__ == '__main__':

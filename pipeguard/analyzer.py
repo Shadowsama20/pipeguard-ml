@@ -1,7 +1,7 @@
 """Track common data preparation operations without executing user code."""
 
 import ast
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import count
 
 
@@ -17,15 +17,24 @@ STATISTICS = {
     "value_counts",
 }
 PANDAS_MUTATORS = {"fillna", "replace", "where", "mask", "clip"}
+PANDAS_ARITHMETIC = {
+    "add", "sub", "subtract", "mul", "multiply", "div", "divide", "truediv",
+    "floordiv", "pow", "radd", "rsub", "rmul", "rdiv", "rtruediv", "rfloordiv", "rpow",
+}
 STATELESS_PREPROCESSORS = {"Binarizer", "FunctionTransformer", "Normalizer"}
 CV_FUNCTIONS = {"cross_val_score", "cross_validate", "cross_val_predict"}
-CV_SEARCHES = {"sklearn.model_selection.GridSearchCV", "sklearn.model_selection.RandomizedSearchCV"}
+CALIBRATOR = "sklearn.calibration.CalibratedClassifierCV"
+FROZEN_ESTIMATOR = "sklearn.frozen.FrozenEstimator"
+CV_SEARCHES = {"sklearn.model_selection.GridSearchCV", "sklearn.model_selection.RandomizedSearchCV",
+               CALIBRATOR}
 FIT_METHODS = {"fit", "fit_transform", "partial_fit"}
 MAX_HELPER_DEPTH = 8
-# Restrict expansion to straightforward expressions, not arbitrary function bodies.
+MAX_HELPER_STATEMENTS = 8
+MAX_HELPER_EXPANSIONS = 1024
+# Restrict expansion to straight-line local assignments and a return, not arbitrary bodies.
 HELPER_EXPRESSIONS = (
     ast.Call, ast.Attribute, ast.Name, ast.Load, ast.Constant, ast.keyword,
-    ast.Subscript, ast.Slice, ast.Tuple, ast.List,
+    ast.Subscript, ast.Slice, ast.Tuple, ast.List, ast.BinOp, ast.operator,
 )
 
 
@@ -47,6 +56,13 @@ class Value:
     qualified: str = ""
     preprocessor: bool = False
     items: tuple["Value", ...] = ()
+    # Source keys of a split from which this value descends, kept separate from
+    # ordinary lineage so a raw split does not inherit discarded fit results.
+    split_sources: frozenset[int] = frozenset()
+    # Origins distinguish statistics computed on these rows from independent
+    # reference statistics. Include the source key and its lineage, not a name.
+    statistic_origins: frozenset[tuple[Diagnostic, int, frozenset[int]]] = frozenset()
+    cv_statistics: frozenset[Diagnostic] = frozenset()
 
 
 class Analyzer(ast.NodeVisitor):
@@ -56,13 +72,14 @@ class Analyzer(ast.NodeVisitor):
         self.bindings: dict[str, Value] = {}
         self.diagnostics: set[Diagnostic] = set()
         self.fits: dict[int, set[Diagnostic]] = {}
-        self.fitted_inputs: dict[int, tuple[int, Value]] = {}
+        self.fitted_inputs: dict[int, tuple[tuple[int, Value], ...]] = {}
         self.cv_findings: dict[int, Diagnostic] = {}
         self.next_key = count()
         self.module_bindings = self.bindings
         self.module_statement = None
-        self.helpers: dict[int, tuple[ast.FunctionDef, ast.expr, int]] = {}
+        self.helpers: dict[int, tuple[ast.FunctionDef, tuple[ast.stmt, ...], int]] = {}
         self.active_helpers: set[int] = set()
+        self.helper_expansions = 0
 
     def visit_Module(self, node):
         # Only directly declared module-level functions are eligible; nested
@@ -73,7 +90,7 @@ class Analyzer(ast.NodeVisitor):
         self.module_statement = None
 
     def value(self, parts=(), *, partitions=(), qualified="", preprocessor=False,
-              statistics=(), items=()):
+              statistics=(), items=(), split_sources=(), statistic_origins=(), cv_statistics=()):
         parts = tuple(parts)
         key = next(self.next_key)
         return Value(
@@ -84,6 +101,9 @@ class Analyzer(ast.NodeVisitor):
             qualified,
             preprocessor,
             tuple(items),
+            frozenset(split_sources).union(*(part.split_sources for part in parts)),
+            frozenset(statistic_origins).union(*(part.statistic_origins for part in parts)),
+            frozenset(cv_statistics).union(*(part.cv_statistics for part in parts)),
         )
 
     def location(self, node, code, message):
@@ -148,12 +168,12 @@ class Analyzer(ast.NodeVisitor):
         binding = self.value()
         self.bindings[node.name] = binding
         if isinstance(node, ast.FunctionDef) and node is self.module_statement:
-            expression = self.helper_expression(node)
-            if expression is not None:
-                self.helpers[binding.key] = (node, expression, self.cell)
+            body = self.helper_body(node)
+            if body is not None:
+                self.helpers[binding.key] = (node, body, self.cell)
 
     @staticmethod
-    def helper_expression(node):
+    def helper_body(node):
         args = node.args
         if (node.decorator_list or args.defaults or any(x is not None for x in args.kw_defaults)
                 or args.vararg or args.kwarg):
@@ -163,26 +183,48 @@ class Analyzer(ast.NodeVisitor):
                 and isinstance(body[0].value, ast.Constant)
                 and isinstance(body[0].value.value, str)):
             body = body[1:]
-        if len(body) != 1 or not isinstance(body[0], ast.Return):
+        if (not body or len(body) > MAX_HELPER_STATEMENTS + 1
+                or not isinstance(body[-1], ast.Return)):
             return None
-        expression = body[0].value
-        if expression is None or not all(isinstance(n, HELPER_EXPRESSIONS)
-                                         for n in ast.walk(expression)):
-            return None
-        # Avoid expansions containing unpacked keywords or explicit in-place mutation.
-        if any(isinstance(n, ast.keyword) and (n.arg is None or n.arg == "inplace")
-               for n in ast.walk(expression)):
-            return None
-        return expression
+        constructed = set()
+        for statement in body[:-1]:
+            if (isinstance(statement, ast.Assign) and len(statement.targets) == 1
+                    and isinstance(statement.targets[0], ast.Name)):
+                name = statement.targets[0].id
+                # Standalone fit calls are allowed on a local call result, not
+                # arbitrary globals or parameters. The analyzer still requires
+                # a recognized preprocessor to give the call fitted state.
+                if isinstance(statement.value, ast.Call):
+                    constructed.add(name)
+                else:
+                    constructed.discard(name)
+            elif not (isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call)
+                      and isinstance(statement.value.func, ast.Attribute)
+                      and statement.value.func.attr in {"fit", "partial_fit"}
+                      and isinstance(statement.value.func.value, ast.Name)
+                      and statement.value.func.value.id in constructed):
+                return None
+        for statement in body:
+            expression = statement.value
+            if expression is None or not all(isinstance(n, HELPER_EXPRESSIONS)
+                                             for n in ast.walk(expression)):
+                return None
+            # Avoid unpacked keywords or explicit mutation. Attribute/subscript
+            # assignments, branches and global/nonlocal statements are excluded above.
+            if any(isinstance(n, ast.keyword) and (n.arg is None or n.arg == "inplace")
+                   for n in ast.walk(expression)):
+                return None
+        return tuple(body)
 
     def call_helper(self, callee, call, args, keywords):
-        """Evaluate a simple return expression with call-site argument lineage."""
+        """Evaluate bounded local assignments and a return with argument lineage."""
         if (callee.key not in self.helpers or callee.key in self.active_helpers
-                or len(self.active_helpers) >= MAX_HELPER_DEPTH):
+                or len(self.active_helpers) >= MAX_HELPER_DEPTH
+                or self.helper_expansions >= MAX_HELPER_EXPANSIONS):
             return None
         if any(isinstance(arg, ast.Starred) for arg in call.args) or None in keywords:
             return None
-        definition, expression, cell = self.helpers[callee.key]
+        definition, body, cell = self.helpers[callee.key]
         params = definition.args
         positional = [*params.posonlyargs, *params.args]
         if len(args) > len(positional):
@@ -196,11 +238,20 @@ class Analyzer(ast.NodeVisitor):
         if len(bound) != len(positional) + len(params.kwonlyargs):
             return None
         saved_bindings, saved_cell = self.bindings, self.cell
-        self.bindings = {**self.module_bindings, **bound}
+        # Local assignment names shadow module globals throughout the body, even
+        # before their first assignment. Parameters already carry caller values.
+        local_names = {statement.targets[0].id for statement in body[:-1]
+                       if isinstance(statement, ast.Assign)}
+        self.bindings = {**self.module_bindings,
+                         **{name: self.value() for name in local_names - bound.keys()},
+                         **bound}
         self.cell = cell
         self.active_helpers.add(callee.key)
+        self.helper_expansions += 1
         try:
-            return self.expression(expression)
+            for statement in body[:-1]:
+                self.visit(statement)
+            return self.expression(body[-1].value)
         finally:
             self.active_helpers.remove(callee.key)
             self.bindings, self.cell = saved_bindings, saved_cell
@@ -244,6 +295,10 @@ class Analyzer(ast.NodeVisitor):
         if isinstance(node, (ast.List, ast.Tuple)):
             items = tuple(self.expression(element) for element in node.elts)
             return self.value(items, items=items)
+        if isinstance(node, ast.BinOp):
+            left, right = self.expression(node.left), self.expression(node.right)
+            matches = self.match_statistics(left, (right,)) | self.match_statistics(right, (left,))
+            return self.value((left, right), cv_statistics=matches)
         if isinstance(node, ast.NamedExpr):
             value = self.expression(node.value)
             self.bind(node.target, value)
@@ -273,6 +328,15 @@ class Analyzer(ast.NodeVisitor):
             return self.split([source]) if source is not None else self.value()
 
         package, _, member = qualified.rpartition(".")
+        if qualified == FROZEN_ESTIMATOR:
+            return self.value(qualified=qualified)
+        if qualified == CALIBRATOR:
+            estimator = args[0] if args else keywords.get("estimator", keywords.get("base_estimator"))
+            prefit = any(kw.arg == "cv" and isinstance(kw.value, ast.Constant)
+                         and kw.value.value == "prefit" for kw in node.keywords)
+            if prefit or (estimator is not None and estimator.qualified == FROZEN_ESTIMATOR):
+                return self.value()
+            return self.value(qualified=qualified)
         if package == "sklearn.model_selection":
             if qualified in CV_SEARCHES:
                 return self.value(qualified=qualified)
@@ -301,20 +365,26 @@ class Analyzer(ast.NodeVisitor):
         if owner and owner.preprocessor:
             source = args[0] if args else keywords.get("X")
             if method in FIT_METHODS and source is not None:
-                # A named estimator also retains learned state after the call.
-                retains_state = method != "fit_transform" or not isinstance(node.func.value, ast.Call)
-                transformed = self.fit(node, method, source, retains_state=retains_state)
-                self.fitted_inputs[owner.key] = (source.key, transformed)
+                # Keep fitted state on the estimator, not on the raw features.
+                # Discarding an unused fit must not taint a later raw split.
+                transformed = self.fit(node, method, source)
+                # Ordinary fit replaces learned state; partial_fit accumulates it.
+                previous = self.fitted_inputs.get(owner.key, ()) if method == "partial_fit" else ()
+                self.fitted_inputs[owner.key] = (*previous, (source.key, transformed))
                 return transformed if method == "fit_transform" else owner
             if method == "transform" and source is not None:
-                fitted = self.fitted_inputs.get(owner.key)
-                if fitted is not None:
-                    fit_key, transformed = fitted
-                    if fit_key in source.lineage or source.key in transformed.lineage:
-                        return self.value((source, transformed))
-                return self.value((source,))
+                relevant = []
+                for fit_key, transformed in self.fitted_inputs.get(owner.key, ()):
+                    if fit_key in source.split_sources:
+                        # A full-data fit was reused on a descendant of a split of
+                        # that data. A replacement fit on training alone is clean.
+                        self.diagnostics.update(self.fits.get(transformed.key, ()))
+                        relevant.append(transformed)
+                    elif fit_key in source.lineage or source.key in transformed.lineage:
+                        relevant.append(transformed)
+                return self.value((source, *relevant))
 
-        if owner and method in STATISTICS and not (owner.qualified or owner.partitions):
+        if owner and method in STATISTICS and not owner.qualified:
             # Reducing columns within a row does not learn across samples.
             axis = next((kw.value for kw in node.keywords if kw.arg == "axis"), None)
             axis_position = 1 if method == "quantile" else 0
@@ -325,9 +395,15 @@ class Analyzer(ast.NodeVisitor):
             diagnostic = self.location(
                 node, "PG003", f".{method}() contributes a statistic computed before the split"
             )
-            return self.value((owner, *parts), statistics=(diagnostic,))
+            # A statistic fitted on outer training data is still unsafe for
+            # inner CV, but retain the existing PG003 outer-split semantics.
+            return self.value((owner, *parts),
+                              statistics=() if owner.partitions else (diagnostic,),
+                              statistic_origins=((diagnostic, owner.key, owner.lineage),))
 
-        result = self.value(([owner] if owner else []) + parts)
+        matches = (self.match_statistics(owner, parts)
+                   if owner and method in PANDAS_MUTATORS | PANDAS_ARITHMETIC else ())
+        result = self.value(([owner] if owner else []) + parts, cv_statistics=matches)
         if owner and method in PANDAS_MUTATORS and any(
             kw.arg == "inplace" and isinstance(kw.value, ast.Constant) and kw.value.value is True
             for kw in node.keywords
@@ -335,17 +411,21 @@ class Analyzer(ast.NodeVisitor):
             self.bind(node.func.value, result)
         return result
 
-    def fit(self, node, method, source, *, retains_state=False):
+    @staticmethod
+    def match_statistics(target, parts):
+        """Recognize learned statistics applied to related features, not reference data."""
+        return {finding for part in parts for finding, key, lineage in part.statistic_origins
+                if key in target.lineage or target.key in lineage}
+
+    def fit(self, node, method, source):
         transformed = self.value((source,))
         if "test" in source.partitions:
             self.diagnostics.add(self.location(
                 node, "PG002", f"{method} learns from a held-out test partition"
             ))
         else:
-            diagnostic = self.location(node, "PG001", f"{method} learns from data before it is split")
+            diagnostic = self.location(node, "PG001", f"{method} learns from data used across a recognized split")
             self.fits[transformed.key] = {diagnostic}
-            if retains_state:
-                self.fits[source.key] = self.fits.get(source.key, set()) | {diagnostic}
         self.cv_findings[transformed.key] = self.location(
             node, "PG004", f"{method} learns from features before cross-validation. "
             "fit preprocessing inside each fold using a Pipeline"
@@ -357,6 +437,11 @@ class Analyzer(ast.NodeVisitor):
             self.diagnostics.update(
                 self.cv_findings[key] for key in features.lineage if key in self.cv_findings
             )
+            self.diagnostics.update(
+                replace(finding, code="PG004", message="A statistic learned from features before "
+                        "cross-validation; compute preprocessing statistics inside each fold")
+                for finding in features.cv_statistics
+            )
 
     def split(self, args):
         items = []
@@ -364,5 +449,7 @@ class Analyzer(ast.NodeVisitor):
             for key in source.lineage:
                 self.diagnostics.update(self.fits.get(key, ()))
             self.diagnostics.update(source.statistics)
-            items.extend(self.value(partitions=(partition,)) for partition in ("train", "test"))
+            items.extend(self.value(partitions=(partition,),
+                                    split_sources=source.lineage | source.split_sources)
+                         for partition in ("train", "test"))
         return self.value(items, items=items)

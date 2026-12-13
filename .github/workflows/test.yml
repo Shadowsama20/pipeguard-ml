@@ -36,4 +36,6 @@ jobs:
           pipeguard --help
       - name: Run leakage benchmark regression gate
         working-directory: ${{ runner.temp }}
-        run: python -I "$GITHUB_WORKSPACE/benchmarks/run.py" --check
+        run: |
+          python -I "$GITHUB_WORKSPACE/benchmarks/run.py" --check
+          python -I "$GITHUB_WORKSPACE/benchmarks/run.py" --corpus "$GITHUB_WORKSPACE/benchmarks/phase2_cases.json" --strict

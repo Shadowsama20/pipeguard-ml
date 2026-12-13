@@ -108,6 +108,25 @@ def scan(path, index_splits=()):
     return sorted(analyzer.diagnostics), errors
 
 
+def valid_index_split(name):
+    return (isinstance(name, str) and "." in name
+            and all(part.isidentifier() for part in name.split(".")))
+
+
+def project_index_splits(config):
+    """Load declarative configuration; never import or execute project code."""
+    try:
+        data = json.loads(config.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise ValueError(f"{config}: {error}") from error
+    if not isinstance(data, dict) or set(data) - {"index_splits"}:
+        raise ValueError(f"{config}: expected an object containing only 'index_splits'")
+    names = data.get("index_splits", [])
+    if not isinstance(names, list) or not all(valid_index_split(name) for name in names):
+        raise ValueError(f"{config}: index_splits must be a list of fully qualified functions")
+    return names
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Find ML preprocessing data leakage.")
     parser.add_argument("paths", type=Path, nargs="+", help="Python files, notebooks, or directories")
@@ -115,14 +134,25 @@ def main(argv=None):
         "--index-split", action="append", default=[], metavar="MODULE.FUNCTION",
         help="recognize an imported helper that takes X and returns train and test indices",
     )
+    config_options = parser.add_mutually_exclusive_group()
+    config_options.add_argument("--config", type=Path, metavar="FILE",
+                                help="read index_splits from a JSON project configuration")
+    config_options.add_argument("--no-config", action="store_true",
+                                help="ignore the default .pipeguard.json in the working directory")
     options = parser.parse_args(argv)
-    if any("." not in name or not all(part.isidentifier() for part in name.split("."))
-           for name in options.index_split):
+    if not all(valid_index_split(name) for name in options.index_split):
         parser.error("--index-split requires a fully qualified module and function")
     status = 0
     try:
+        config = options.config
+        if config is None and not options.no_config:
+            default_config = Path.cwd() / ".pipeguard.json"
+            if default_config.exists():
+                config = default_config
+        configured = project_index_splits(config) if config is not None else []
+        index_splits = (*configured, *options.index_split)
         for path in discover(options.paths):
-            diagnostics, errors = scan(path, options.index_split)
+            diagnostics, errors = scan(path, index_splits)
             for finding in diagnostics:
                 prefix = f"{path}:cell {finding.cell}" if finding.cell else str(path)
                 print(f"{prefix}:{finding.line}:{finding.column}: {finding.code} {finding.message}")
