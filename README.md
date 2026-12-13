@@ -11,7 +11,7 @@ python -m pip install .
 pipeguard train.py notebooks/
 ```
 
-From the checkout you can also run `python -m pipeguard train.py` without installing. Directory inputs are scanned recursively. The CLI exits with 0 for a clean scan, 1 for findings, and 2 for input or parse errors. Findings include the file, line, column, and rule code. Notebook findings also include the one-based cell number, counting Markdown cells.
+From the checkout you can also run `python -m pipeguard train.py` without installing. Directory inputs are scanned recursively. The CLI exits with 0 for a clean scan, 1 for findings, and 2 for input or parse errors, including files nested too deeply to analyze; other files are still scanned. Findings include the file, line, column, and rule code. Notebook findings also include the one-based cell number, counting Markdown cells.
 
 The distribution name is `pipeguard-ml`. The installed command is `pipeguard`.
 
@@ -115,4 +115,4 @@ challenge failures are reported separately, not suppressed from the overall metr
 
 ## Analysis scope
 
-Pipeguard recognizes explicit scikit-learn imports, common preprocessing modules, simple aliases, `train_test_split`, and configured index-split helpers. It analyzes notebooks in saved cell order and skips common IPython line magics and non-Python cell magics. Its checks use local data flow, bounded simple-helper expansion and source order. Dynamic calls, unconfigured custom splitters, general interprocedural and cross-file analysis, and notebook execution history are outside its model. The pandas rule matches method names and can also report statistics from pandas-like objects. Review findings in context.
+Pipeguard recognizes explicit scikit-learn imports, common preprocessing modules, simple aliases, `train_test_split`, and configured index-split helpers. It analyzes notebooks in saved cell order and skips common IPython line magics and non-Python cell magics. Its checks use local data flow, bounded simple-helper expansion and source order. Dynamic calls, unconfigured custom splitters, general interprocedural and cross-file analysis, and notebook execution history are outside its model. Transformers whose fit learns only the input shape or random weights (`Binarizer`, `FunctionTransformer`, `Normalizer`, `PolynomialFeatures`, `AdditiveChi2Sampler`, `PolynomialCountSketch`, `SkewedChi2Sampler` and the random projections) are not treated as learning from rows. `Nystroem` keeps sampled rows and `RBFSampler(gamma="scale")` uses the data's variance, so both are still checked. The pandas rule matches method names and can also report statistics from pandas-like objects. Review findings in context.
