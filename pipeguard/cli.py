@@ -102,7 +102,17 @@ def scan(path, index_splits=()):
                 else:
                     errors.append(f"{prefix}: {error}")
                 continue
-            analyzer.visit(tree)
+            except (RecursionError, MemoryError):
+                # CPython's parser reports extreme nesting with these errors.
+                errors.append(f"{prefix}: too deeply nested to parse")
+                continue
+            try:
+                analyzer.visit(tree)
+            except RecursionError:
+                # An interrupted visit can leave scope state inconsistent, so
+                # keep earlier findings but stop analyzing this file.
+                errors.append(f"{prefix}: too deeply nested to analyze")
+                break
     except (OSError, ValueError, SyntaxError) as error:
         errors.append(f"{path}: {error}")
     return sorted(analyzer.diagnostics), errors

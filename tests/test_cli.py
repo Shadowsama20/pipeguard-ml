@@ -157,6 +157,47 @@ train, test = split(scale(X, axis=1))
         self.assertEqual(output, "")
         self.assertIn("training.py:1:", errors)
 
+    def test_deeply_nested_file_is_reported_without_stopping_scan(self):
+        with TemporaryDirectory() as directory:
+            Path(directory, "a_deep.py").write_text("x = " + "-" * 3000 + "1\n", encoding="utf-8")
+            Path(directory, "b_train.py").write_text(
+                IMPORTS + "X = Scaler().fit_transform(X)\na, b = split(X)\n", encoding="utf-8"
+            )
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                status = main([directory])
+        self.assertEqual(status, 2)
+        self.assertIn("b_train.py:3:5: PG001", stdout.getvalue())
+        self.assertIn("a_deep.py", stderr.getvalue())
+        self.assertIn("too deeply nested", stderr.getvalue())
+        self.assertNotIn("Traceback", stderr.getvalue())
+
+    def test_shape_only_transformers_do_not_learn_from_rows(self):
+        source = """\
+from sklearn.kernel_approximation import SkewedChi2Sampler
+from sklearn.model_selection import train_test_split as split
+from sklearn.preprocessing import PolynomialFeatures
+from sklearn.random_projection import GaussianRandomProjection
+X = PolynomialFeatures(2).fit_transform(X)
+X = SkewedChi2Sampler(random_state=0).fit_transform(X)
+X = GaussianRandomProjection(8).fit_transform(X)
+a, b = split(X)
+"""
+        self.assertEqual(self.run_scan("safe.py", source), (0, "", ""))
+
+    def test_data_dependent_kernel_maps_still_learn_from_rows(self):
+        source = """\
+from sklearn.kernel_approximation import Nystroem, RBFSampler
+from sklearn.model_selection import train_test_split as split
+X = Nystroem().fit_transform(X)
+X = RBFSampler(gamma="scale").fit_transform(X)
+a, b = split(X)
+"""
+        status, output, errors = self.run_scan("training.py", source)
+        self.assertEqual((status, errors), (1, ""))
+        self.assertIn("training.py:3:5: PG001", output)
+        self.assertIn("training.py:4:5: PG001", output)
+
 
 if __name__ == "__main__":
     unittest.main()

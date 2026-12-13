@@ -17,7 +17,13 @@ STATISTICS = {
     "value_counts",
 }
 PANDAS_MUTATORS = {"fillna", "replace", "where", "mask", "clip"}
-STATELESS_PREPROCESSORS = {"Binarizer", "FunctionTransformer", "Normalizer"}
+# Fitting these learns only input shape or random weights, not sample statistics.
+# RBFSampler is excluded: gamma="scale" derives gamma from the data's variance.
+STATELESS_PREPROCESSORS = {
+    "Binarizer", "FunctionTransformer", "Normalizer", "PolynomialFeatures",
+    "AdditiveChi2Sampler", "PolynomialCountSketch", "SkewedChi2Sampler",
+    "GaussianRandomProjection", "SparseRandomProjection",
+}
 CV_FUNCTIONS = {"cross_val_score", "cross_validate", "cross_val_predict"}
 CV_SEARCHES = {"sklearn.model_selection.GridSearchCV", "sklearn.model_selection.RandomizedSearchCV"}
 FIT_METHODS = {"fit", "fit_transform", "partial_fit"}
