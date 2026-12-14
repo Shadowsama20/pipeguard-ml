@@ -11,7 +11,7 @@ python -m pip install .
 pipeguard train.py notebooks/
 ```
 
-From the checkout you can also run `python -m pipeguard train.py` without installing. Directory inputs are scanned recursively. The CLI exits with 0 for a clean scan, 1 for findings, and 2 for input or parse errors, including files nested too deeply to analyze; other files are still scanned. Findings include the file, line, column, and rule code. Notebook findings also include the one-based cell number, counting Markdown cells.
+From the checkout you can also run `python -m pipeguard train.py` without installing. Directory inputs are scanned recursively. The CLI exits with 0 for a clean scan, 1 for findings, and 2 for input or parse errors, including files nested too deeply to analyze; other files are still scanned. Findings include the file, line, column, and rule code. Notebook findings also include the one-based cell number, counting Markdown cells. A finding inside another project file names the file and line where the scan entered it; see [Functions and imports](#functions-and-imports).
 
 The distribution name is `pipeguard-ml`. The installed command is `pipeguard`.
 
@@ -100,47 +100,76 @@ The bracketed form suppresses only the listed codes; the bare form suppresses ev
 
 ## Grouped holdout example
 
-The Kepler Exoplanet Transit Classifier holds out entire stars using a project helper. Run this from its checkout:
+The Kepler Exoplanet Transit Classifier holds out entire stars with a project helper, `src.splitting.group_split`, which wraps `GroupShuffleSplit`. Pipeguard follows the import into that helper and recognizes `next(GroupShuffleSplit(...).split(X, y, groups))` as the split, so no configuration is needed:
 
 ```sh
-pipeguard --index-split src.splitting.group_split src/train.py
+pipeguard src/train.py
 ```
 
-Use `--index-split` for an imported helper that takes features as its first positional argument or as `X=` and returns `(train_indices, test_indices)`. The original Kepler training script scanned clean. Adding a full-data scaler fit immediately before `group_split` in a temporary copy produced PG001. Fitting the scaler on `X_train_raw` after the split cleared the finding. [Kepler training script](https://github.com/Shadowsama20/Exoplanet-Transit-Classifier/blob/main/src/train.py)
+Adding a full-data scaler fit before `group_split` in a temporary copy produces PG001. Fitting the scaler on `X_train_raw` after the split clears it. The unmodified script reports one PG006 at `src/train.py:49`: every calibration variant is scored on the outer test set for a comparison table. Model selection there uses training-only stars, so this is a report rather than a selection, which PG006 cannot tell apart (see [Analysis scope](#analysis-scope)). [Kepler training script](https://github.com/Shadowsama20/Exoplanet-Transit-Classifier/blob/main/src/train.py)
 
-## Simple preprocessing helpers
+For a splitter Pipeguard cannot see into, such as one from an installed package, name it with `--index-split`. The helper must take features as its first positional argument or as `X=` and return `(train_indices, test_indices)`. A configured name is matched before Pipeguard tries to follow the call:
 
-Pipeguard can follow direct calls to simple same-module helpers, including aliases
-and explicit positional or keyword arguments. For example:
+```sh
+pipeguard --index-split mypackage.split.holdout train.py
+```
+
+## Functions and imports
+
+Pipeguard follows calls into functions defined in the scanned file and in other files of the same project. A typical layout:
 
 ```python
+# src/features.py
 from sklearn.preprocessing import StandardScaler
-from sklearn.model_selection import train_test_split
 
-def prepare(data):
-    return StandardScaler().fit_transform(data)
-
-X_train, X_test = train_test_split(prepare(X))  # PG001 in prepare()
+def build_features(frame, scale=True):
+    features = frame.drop(columns=["label"])
+    if scale:
+        features = StandardScaler().fit_transform(features)
+    return features
 ```
 
-The same helper used only on the training partition is allowed. Findings point
-at the operation in the helper definition, including its original notebook cell.
-Expansion is limited to directly declared, undecorated synchronous functions with
-one return expression (an optional docstring is allowed), required parameters,
-and supported expression forms. Recursive calls and chains beyond eight active
-helper calls fall back to local analysis. General helper side effects, multi-statement
-bodies, dynamic dispatch, defaults, unpacked arguments, forward definitions and
-imports across files are not resolved.
+```python
+# src/train.py
+import pandas as pd
+from sklearn.model_selection import train_test_split
+from src.features import build_features
+
+frame = pd.read_csv("data.csv")
+X = build_features(frame)
+X_train, X_test, y_train, y_test = train_test_split(X, frame["label"])
+```
+
+```text
+$ pipeguard src/train.py
+src/features.py:7:20: PG001 fit_transform learns from data before it is split (reached from src/train.py, line 7)
+```
+
+The finding points at the line that learns from the data and names the call that led there. Calling `build_features(frame, scale=False)` scans clean, and so does calling it only on the training partition. Scanning both files, or the whole directory, reports the finding once. A `# pipeguard: ignore[PG001]` comment on the reported line in `features.py` suppresses it.
+
+Each call is analyzed with the caller's own arguments, so one helper can be clean at one call site and leaky at another. What is followed:
+
+- Module-level `def` functions, called directly or through an alias, with positional, keyword and default arguments. Bodies can have several statements, branches, loops, `with`, `try`, early `return` and `raise`.
+- `if` branches on a literal, or on a parameter whose argument is a literal (`scale=False`). Any other condition keeps both branches.
+- Changes a helper makes to its arguments in place: item and attribute assignment, and pandas `inplace=True`.
+- Imports of project modules: `import src.features`, `from src.features import build_features`, `from . import features` and `from .features import build_features`. A dotted name is looked up from the importing file's folder and up to five parent folders, stopping at a folder that holds `pyproject.toml`, `setup.py`, `setup.cfg` or `.git`. Common third-party packages (`sklearn`, `pandas`, `numpy`, `torch` and others) are never looked up, so a local folder with one of those names is ignored.
+- `next(ShuffleSplit(...).split(X))`, and the same with `StratifiedShuffleSplit` and `GroupShuffleSplit`, as a train and test split.
+
+A function that is never called is still checked once on its own, with unknown parameters. In that case a split of its parameters is treated as a validation split.
+
+What is not followed: methods and classes, functions stored in dicts or lists, `functools.partial`, decorated functions, nested functions, `*args` and `**kwargs` at the call site, and modules outside the project. A call back into a function that is already being analyzed is treated as an unknown call. Expansion stops after eight nested calls, after 5,000 analyzed statements for one top-level statement and after 40,000 for the whole scan. Past those limits, analysis continues with what has been learned so far, so some leaks in very large call graphs are missed. Variables bound by a `for` loop are not tied to the iterated data.
 
 ## Reproducible benchmark
 
-The [benchmark](benchmarks/README.md) contains two frozen corpora of labelled positive
-and negative cases, plus unsupported challenge cases: v1 for PG001 to PG004 and v2 for
-PG005, PG006 and the preprocessing gaps. With Pipeguard installed:
+The [benchmark](benchmarks/README.md) contains three frozen corpora of labelled positive
+and negative cases, plus unsupported challenge cases: v1 for PG001 to PG004, v2 for
+PG005, PG006 and the preprocessing gaps, and v3 for leaks inside functions and other
+project files. With Pipeguard installed:
 
 ```sh
 python benchmarks/run.py --check --output benchmark-results.json
 python benchmarks/run.py --corpus benchmarks/cases_v2.json --check
+python benchmarks/run.py --corpus benchmarks/cases_v3.json --check
 ```
 
 The CI gate requires exact results for the supported core and helper cases; known
@@ -148,6 +177,6 @@ challenge failures are reported separately, not suppressed from the overall metr
 
 ## Analysis scope
 
-Pipeguard recognizes explicit scikit-learn imports, common preprocessing modules, simple aliases, `train_test_split`, and configured index-split helpers. It analyzes notebooks in saved cell order, skips notebooks whose metadata names another kernel language such as R, and skips common IPython line magics and non-Python cell magics. Its checks use local data flow, bounded simple-helper expansion and source order. Dynamic calls, unconfigured custom splitters, general interprocedural and cross-file analysis, and notebook execution history are outside its model. Transformers whose fit learns only the input shape or random weights (`Binarizer`, `FunctionTransformer`, `Normalizer`, `PolynomialFeatures`, `AdditiveChi2Sampler`, `PolynomialCountSketch`, `SkewedChi2Sampler` and the random projections) are not treated as learning from rows. `Nystroem` keeps sampled rows and `RBFSampler(gamma="scale")` uses the data's variance, so both are still checked. The pandas rule matches method names and can also report statistics from pandas-like objects.
+Pipeguard recognizes explicit scikit-learn imports, common preprocessing modules, simple aliases, `train_test_split`, the shuffle splitters used through `next(...split(X))`, and configured index-split helpers. It analyzes notebooks in saved cell order, skips notebooks whose metadata names another kernel language such as R, and skips common IPython line magics and non-Python cell magics. Its checks use data flow through the scanned file and the project functions it calls, within the bounds listed under [Functions and imports](#functions-and-imports), in source order. Dynamic calls, methods, custom splitters it cannot see into, and notebook execution history are outside its model. Transformers whose fit learns only the input shape or random weights (`Binarizer`, `FunctionTransformer`, `Normalizer`, `PolynomialFeatures`, `AdditiveChi2Sampler`, `PolynomialCountSketch`, `SkewedChi2Sampler` and the random projections) are not treated as learning from rows. `Nystroem` keeps sampled rows and `RBFSampler(gamma="scale")` uses the data's variance, so both are still checked. The pandas rule matches method names and can also report statistics from pandas-like objects.
 
-PG005 and PG006 have further limits. A file is treated as test data when its name contains `test` as a separate word (`test.csv`, `X_test.parquet`), so other naming schemes are missed. Rows are recovered from a concatenated frame only through `frame[:n]`, `frame[n:]` and the same `.iloc` slices; boolean masks are not followed. Models are identified by the variable they are reached through. Metrics are recognized from `sklearn.metrics` and `.score()`; Keras `evaluate()`, hand-written metrics and thresholds chosen inside a `lambda` are missed. Splits of a function's own parameters are assumed to be validation splits and do not count toward PG006. PG006 follows Yang et al.'s definition and does not know whether the scores were used to choose anything, so a tutorial that compares models on the test set only to illustrate them is still reported. Review findings in context.
+PG005 and PG006 have further limits. A file is treated as test data when its name contains `test` as a separate word (`test.csv`, `X_test.parquet`), so other naming schemes are missed. Rows are recovered from a concatenated frame only through `frame[:n]`, `frame[n:]` and the same `.iloc` slices; boolean masks are not followed. Models are identified by the variable they are reached through. Metrics are recognized from `sklearn.metrics` and `.score()`; Keras `evaluate()`, hand-written metrics and thresholds chosen inside a `lambda` are missed. A split of training data (for example, an inner fit and assessment split) produces validation data: scoring several models on it is model selection done correctly and is not PG006, while fitting a preprocessor on it is still PG002 and a statistic taken before it is still PG003. In a function that is never called, splits of its own parameters are also treated as validation splits. PG006 follows Yang et al.'s definition and does not know whether the scores were used to choose anything, so a tutorial that compares models on the test set only to illustrate them is still reported. Review findings in context.

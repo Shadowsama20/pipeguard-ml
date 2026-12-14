@@ -205,3 +205,142 @@ The fixes have regression tests, and the frozen corpora did not change. Treat
 6 true findings out of 8 new ones as development-sample precision, not an
 independent estimate. Recall on real notebooks was not measured: nobody labelled
 the leakage in these repositories that Pipeguard misses.
+
+# Benchmark v3: leaks inside functions and other project files
+
+v1 and v2 stay frozen and their `--check` gates are unchanged. v3 is a separate
+corpus for call-site analysis of project functions and imports across files.
+
+## Research question
+
+Real projects rarely fit a scaler on line 12 of `train.py`. The leak sits in
+`load_data()` or `build_features()` in another module, often behind a flag or
+several statements. Can Pipeguard find leaks that only show up once a call is
+followed into a function body or an imported module, without new false alarms
+on v1, v2 and public repositories?
+
+## Protocol
+
+- Baseline: `e56cdc6` (main before this change). Candidate: this change.
+- Corpus: `cases_v3.json`, SHA-256 `12a65251ec67b4b1ceebba24d006400a679e22002bd2f4b1cfabca4ebae5f735`.
+  Expected findings were written and the file committed before the analyzer was
+  changed. The same author wrote the corpus and the candidate, so it measures
+  whether the intended semantics were implemented, not real-world accuracy.
+- 45 cases (31 positive, 14 clean): 40 core, 5 challenge. 21 cases are
+  multi-file projects, written to a temporary folder with a `pyproject.toml`.
+  An expected finding in another file carries that file's path, and the runner
+  scores `(cell, line, rule, file)`. Otherwise scoring is identical to v1.
+- `--check` requires exact matches for all 40 core cases.
+
+```sh
+python benchmarks/run.py --corpus benchmarks/cases_v3.json --repeat 7 --check
+```
+
+## Observed local results
+
+CPython 3.13.18 on Linux, seven repeated scans each. The baseline was run with
+the candidate's runner, which it needs for multi-file cases.
+
+| Measure | Baseline | Candidate |
+| --- | ---: | ---: |
+| Correct findings | 0 | 26 |
+| Unexpected findings | 0 | 0 |
+| Missed findings | 31 | 5 |
+| Precision | n/a | 100.00% |
+| Recall | 0.00% | 83.87% |
+| Exact cases | 14/45 | 40/45 |
+| Core exact cases | 14/40 | 40/40 |
+| Challenge exact cases | 0/5 | 0/5 |
+| Clean cases flagged | 0/14 | 0/14 |
+| Median scan of corpus | 9.7 ms | 20.9 ms |
+
+The baseline's 14 exact cases are all clean cases: it reported nothing on v3.
+
+On the earlier corpora:
+
+| Corpus | Baseline TP/FP/FN, exact | Candidate TP/FP/FN, exact | Median scan |
+| --- | --- | --- | --- |
+| v1 | 29/1/4, 44/49 | 30/1/3, 45/49 | 8.4 → 12.6 ms |
+| v2 | 22/2/2, 41/45 | 22/2/2, 41/45 | 10.4 → 14.3 ms |
+
+v1 `challenge_multistatement` now passes. The other v1 and v2 challenge results
+are unchanged, including the v1 discarded-fit false alarm.
+
+Scanning whole repositories (below) took 0.3–0.8 s per repository under both
+versions. A synthetic worst case (calls nested seven deep, ten calls per function,
+31 heavy statements) took 2.4 s and still reported its leak. Deeper or larger call
+graphs hit the expansion limits and lose findings rather than time.
+
+## Remaining failures (challenge cases)
+
+All five are leaks the candidate misses:
+
+- `challenge_class_method`: a scaler fitted inside a method of a project class.
+- `challenge_dispatch_table`: a helper called through a `{"name": function}` dict.
+- `challenge_partial`: a helper wrapped in `functools.partial`.
+- `challenge_decorated_helper`: a helper under a project decorator.
+- `challenge_star_args`: a helper called with `*args`.
+
+Methods are the most important gap: class-based feature pipelines are common.
+
+## Real-project check
+
+Nine public repositories at fixed commits, about 290 Python notebooks and
+265 Python files, scanned by both versions:
+
+| Repository | Commit | Baseline | Candidate |
+| --- | --- | ---: | ---: |
+| ageron/handson-ml3 | `ef1c9f5` | 5 | 5 |
+| amueller/introduction_to_ml_with_python | `ea60cf6` | 8 | 8 |
+| jakevdp/PythonDataScienceHandbook | `d662314` | 0 | 0 |
+| microsoft/ML-For-Beginners | `8598882` | 4 | 4 |
+| DataTalksClub/machine-learning-zoomcamp | `f5c2dce` | 18 | 7 |
+| DataTalksClub/mlops-zoomcamp | `1d2234a` | 0 | 0 |
+| GokuMohandas/Made-With-ML | `3361aeb` | 0 | 0 |
+| iterative/example-get-started | `06ea489` | 0 | 0 |
+| khuyentran1401/data-science-template | `bcdd773` | 0 | 0 |
+
+The candidate added no findings in any of them. The 11 it dropped, all in
+machine-learning-zoomcamp, were PG006 reports on homework notebooks and one script
+that tune a hyperparameter on `y_val` or `validation_y`, the third part of a
+train, validation and test split. Each was checked by hand. That is correct model
+selection, and the baseline reported it only because it treated a validation split
+like a test split.
+
+On the Kepler Exoplanet Transit Classifier (`8ad30ca`), the baseline with
+`--index-split src.splitting.group_split` reported nothing. The candidate, with or
+without the flag, reports one PG006 at `src/train.py:49`, where every calibration
+variant is scored on the outer test set for a comparison table. Selection there
+uses training-only stars, so this is a report, not a selection, but it matches
+Yang et al.'s definition. Pipeguard's own source, and two other projects by the
+same author, scan clean.
+
+These repositories are mostly tutorials with little cross-file structure, so
+the table shows that the change did not add noise. It does not show that the
+change finds new real leaks: none of them contained one Pipeguard could now see.
+
+## Mutation study
+
+To test real project layouts, leaks were inserted one at a time into the Kepler
+repository (5 leaks, 2 clean controls) and into machine-learning-zoomcamp
+`cohorts/2026/data/validate_homework.py` (3 leaks, 1 control). Most are inside an
+imported loader, a shared preparation helper or a helper called before a split. A
+mutation counts as detected when the expected rule is reported at the inserted line.
+A control fails if any new finding appears. The baseline ran Kepler with
+`--index-split`; the candidate ran with no flags.
+
+| | Baseline | Candidate, as first run | Candidate, final |
+| --- | ---: | ---: | ---: |
+| Leaks detected | 2/8 | 7/8 | 8/8 |
+| Controls with a new finding | 0/3 | 1/3 | 1/3 |
+
+The mutations and their expected rules were written down before the first
+candidate run. That run missed X4, a median imputation over all training rows
+before an inner fit and assessment split, because PG003 only looked at outer
+splits. PG003 was then extended to nested splits, so the final 8/8 is not a
+held-out result. The control failure is XC1: a scaler fitted on the training rows
+and then discarded, followed by a nested split. It is the v1 discarded-fit false
+alarm in a new place, and it is not fixed.
+
+As with v1 and v2, the same person wrote the corpus, the mutations and the code.
+Recall on real code that nobody seeded was not measured.
