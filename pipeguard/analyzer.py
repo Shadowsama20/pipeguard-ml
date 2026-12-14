@@ -33,6 +33,16 @@ STATELESS_PREPROCESSORS = {
     "GaussianRandomProjection", "SparseRandomProjection",
     "FeatureHasher", "HashingVectorizer", "PatchExtractor",
 }
+# Documented for encoding targets: fitted on the target alone they learn nothing about
+# the features, so they are reported only when the result reaches the features.
+TARGET_ENCODERS = {"LabelEncoder", "LabelBinarizer", "MultiLabelBinarizer"}
+# Modules removed in scikit-learn 0.20 that old notebooks still import.
+LEGACY_MODULES = {
+    "sklearn.cross_validation": "sklearn.model_selection",
+    "sklearn.grid_search": "sklearn.model_selection",
+}
+# Methods that call a function on a frame, its columns or its groups.
+FRAME_CALLBACKS = {"apply", "transform", "agg", "aggregate"}
 CV_FUNCTIONS = {"cross_val_score", "cross_validate", "cross_val_predict"}
 CV_SEARCHES = {"sklearn.model_selection.GridSearchCV", "sklearn.model_selection.RandomizedSearchCV"}
 FIT_METHODS = {"fit", "fit_transform", "partial_fit"}
@@ -271,7 +281,15 @@ class Analyzer(ast.NodeVisitor):
         self.diagnostics: set[Diagnostic] = set()
         self.fits: dict[int, set[Diagnostic]] = {}
         self.fitted_inputs: dict[int, tuple[int, Value]] = {}
+        # The expression each preprocessor was fitted on: enc.fit(df["c"]) and a later
+        # enc.transform(df["c"]) evaluate df["c"] twice, as different values.
+        self.fitted_expressions: dict[int, str] = {}
         self.cv_findings: dict[int, Diagnostic] = {}
+        # Target encoder instances, the findings of their fits, and the column each
+        # fitted result was written to, so dropping that column drops the fit.
+        self.target_encoders: set[int] = set()
+        self.target_fits: set[Diagnostic] = set()
+        self.column_fits: dict[int, str] = {}
         self.overlaps: dict[int, Diagnostic] = {}
         self.trained_on: dict[int, frozenset[int]] = {}
         self.predictions: dict[int, int] = {}
@@ -651,12 +669,49 @@ class Analyzer(ast.NodeVisitor):
                 base = base.value
             if isinstance(base, ast.Name):
                 original = self.name(base.id)
+                column = self.column_name(target)
+                if column is not None:
+                    # Only what this value adds: the frame's own lineage already holds
+                    # fits written to other columns.
+                    for key in value.lineage - original.lineage:
+                        if self.fits.get(key, set()) & self.target_fits:
+                            self.column_fits[key] = column
                 # Column assignment keeps the rows, so concatenated pieces survive.
                 updated = self.value((original, value), pieces=original.pieces)
                 self.mutated[original.key] = updated
                 for name, binding in self.bindings.items():
                     if binding is original:
                         self.bindings[name] = updated
+
+    @staticmethod
+    def column_name(target):
+        """The column of df["col"] or df.loc[:, "col"] as a target, if literal."""
+        if not isinstance(target, ast.Subscript):
+            return None
+        index = target.slice
+        if isinstance(index, ast.Tuple) and len(index.elts) == 2:
+            index = index.elts[1]
+        if isinstance(index, ast.Constant) and isinstance(index.value, str):
+            return index.value
+        return None
+
+    @staticmethod
+    def labels(node):
+        """String labels of a literal str, list or tuple, or None."""
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return {node.value}
+        if isinstance(node, (ast.List, ast.Tuple)) and node.elts and all(
+                isinstance(element, ast.Constant) and isinstance(element.value, str)
+                for element in node.elts):
+            return {element.value for element in node.elts}
+        return None
+
+    def without_columns(self, value, kept=None, dropped=None):
+        """Remove target encoder fits whose column is dropped or not selected."""
+        removed = {key for key in value.lineage if key in self.column_fits
+                   and (self.column_fits[key] in dropped if dropped is not None
+                        else self.column_fits[key] not in kept)}
+        return replace(value, lineage=value.lineage - removed) if removed else value
 
     def expression(self, node):
         if isinstance(node, ast.Name):
@@ -679,6 +734,9 @@ class Analyzer(ast.NodeVisitor):
                 if -len(owner.items) <= index < len(owner.items):
                     return owner.items[index]
             result = self.value((owner, self.expression(node.slice)))
+            kept = self.labels(node.slice)
+            if kept is not None and isinstance(node.slice, (ast.List, ast.Tuple)):
+                result = self.without_columns(result, kept=kept)
             piece = self.positional_piece(node)
             return replace(result, partitions=piece.partitions) if piece else result
         if isinstance(node, (ast.List, ast.Tuple)):
@@ -722,8 +780,21 @@ class Analyzer(ast.NodeVisitor):
         qualified = (f"{owner.qualified}.{method}" if owner.qualified else "") if owner else (
             callee.qualified
         )
+        package = qualified.rpartition(".")[0]
+        if package in LEGACY_MODULES:
+            qualified = f"{LEGACY_MODULES[package]}.{qualified.rpartition('.')[2]}"
         args = [self.expression(arg) for arg in node.args]
         keywords = {kw.arg: self.expression(kw.value) for kw in node.keywords}
+        if (owner and method in FRAME_CALLBACKS and node.args and isinstance(node.args[0], ast.Lambda)
+                and node.args[0].args.args and not self.keyword_in(node, "axis", (1, "columns"))):
+            # df.apply(lambda x: x.fillna(x.median())): x stands for the frame's columns.
+            function = node.args[0]
+            saved = self.bindings
+            self.bindings = {**saved, function.args.args[0].arg: owner}
+            try:
+                args[0] = self.expression(function.body)
+            finally:
+                self.bindings = saved
         parts = [*args, *keywords.values()]
         if qualified == "sklearn.model_selection.train_test_split":
             return self.split(args)
@@ -748,6 +819,37 @@ class Analyzer(ast.NodeVisitor):
             return self.read(node, parts)
         if package == "pandas" and member == "concat":
             return self.concat(node, parts)
+        if package == "pandas" and member in ("qcut", "cut"):
+            # qcut takes quantiles of the rows; cut with a bin count takes their range.
+            source = args[0] if args else keywords.get("x")
+            bins = node.args[1] if len(node.args) > 1 else next(
+                (kw.value for kw in node.keywords if kw.arg in ("q", "bins")), None)
+            learned = member == "qcut" or (isinstance(bins, ast.Constant) and type(bins.value) is int)
+            if source is not None and learned:
+                result = self.statistic(node, f"{member}()", source, parts)
+                if result is not None:
+                    return result
+        if package.split(".")[0] == "category_encoders" and member[:1].isupper():
+            return self.value(preprocessor=True)
+        if owner and method == "append" and len(args) == 1 and not keywords.get("axis"):
+            # DataFrame.append (pandas < 2) stacks rows like pd.concat.
+            pieces = (owner, args[0])
+            with_test = (any("test_file" in piece.partitions for piece in pieces)
+                         and any("test_file" not in piece.partitions for piece in pieces))
+            if with_test:
+                return self.value(parts + [owner], pieces=pieces, partitions=("with_test",))
+        if package == "pandas" and member == "get_dummies":
+            # The columns created depend on the categories present in the rows, as
+            # with a OneHotEncoder fitted on them.
+            source = args[0] if args else keywords.get("data")
+            if source is not None and not source.partitions & {"test", "validation"}:
+                transformed = self.fit(node, "get_dummies", source)
+                # Like LabelBinarizer, it is also used to one-hot encode targets.
+                self.target_fits.update(self.fits.get(transformed.key, ()))
+                return transformed
+            # No fitted object survives the call, so encoding held-out rows on their
+            # own cannot affect the training rows.
+            return self.value(parts)
         if qualified == "sklearn.utils.resample":
             result = self.value(parts)
             if not self.keyword_is(node, "replace", False):
@@ -772,7 +874,10 @@ class Analyzer(ast.NodeVisitor):
 
         if package.startswith("sklearn.") and package.split(".")[1] in PREPROCESSOR_MODULES:
             if member[:1].isupper() or member in PREPROCESSOR_FACTORIES:
-                return self.value(preprocessor=member not in STATELESS_PREPROCESSORS)
+                instance = self.value(preprocessor=member not in STATELESS_PREPROCESSORS)
+                if member in TARGET_ENCODERS:
+                    self.target_encoders.add(instance.key)
+                return instance
             if package == "sklearn.preprocessing" and member in {
                 "scale", "minmax_scale", "maxabs_scale", "robust_scale", "quantile_transform",
                 "power_transform",
@@ -790,13 +895,17 @@ class Analyzer(ast.NodeVisitor):
                 # A named estimator also retains learned state after the call.
                 retains_state = method != "fit_transform" or not isinstance(node.func.value, ast.Call)
                 transformed = self.fit(node, method, source, retains_state=retains_state)
+                if owner.key in self.target_encoders:
+                    self.target_fits.update(self.fits.get(transformed.key, ()))
                 self.fitted_inputs[owner.key] = (source.key, transformed)
+                self.fitted_expressions[owner.key] = self.expression_text(node, "X")
                 return transformed if method == "fit_transform" else owner
             if method == "transform" and source is not None:
                 fitted = self.fitted_inputs.get(owner.key)
                 if fitted is not None:
                     fit_key, transformed = fitted
-                    if fit_key in source.lineage or source.key in transformed.lineage:
+                    if (fit_key in source.lineage or source.key in transformed.lineage
+                            or self.fitted_expressions.get(owner.key) == self.expression_text(node, "X")):
                         return self.value((source, transformed))
                 return self.value((source,))
 
@@ -808,20 +917,23 @@ class Analyzer(ast.NodeVisitor):
             return result
 
         statistic = self.statistic_name(node, owner, method)
-        # Training rows can still be split again, into fit and validation parts.
-        if statistic and not (owner.qualified or owner.partitions & (SPLIT_PARTITIONS - {"train"})):
-            if "with_test" in owner.partitions:
-                diagnostic = self.location(
-                    node, "PG003", f"{statistic} is computed on data combined with the test file"
-                )
-                return self.value((owner, *parts), test_statistics=(diagnostic,))
-            if not owner.partitions - {"train"}:
-                diagnostic = self.location(
-                    node, "PG003", f"{statistic} contributes a statistic computed before the split"
-                )
-                return self.value((owner, *parts), statistics=(diagnostic,))
+        if statistic and not owner.qualified:
+            result = self.statistic(node, statistic, owner, parts)
+            if result is not None:
+                return result
 
         result = self.value(([owner] if owner else []) + parts)
+        if owner and method == "drop":
+            dropped = None
+            for keyword in node.keywords:
+                if keyword.arg == "columns":
+                    dropped = self.labels(keyword.value)
+            if dropped is None and node.args and any(
+                    keyword.arg == "axis" and isinstance(keyword.value, ast.Constant)
+                    and keyword.value.value in (1, "columns") for keyword in node.keywords):
+                dropped = self.labels(node.args[0])
+            if dropped:
+                result = self.without_columns(result, dropped=dropped)
         if owner and method in PANDAS_MUTATORS and any(
             kw.arg == "inplace" and isinstance(kw.value, ast.Constant) and kw.value.value is True
             for kw in node.keywords
@@ -852,6 +964,35 @@ class Analyzer(ast.NodeVisitor):
         return any(kw.arg == name and isinstance(kw.value, ast.Constant)
                    and isinstance(kw.value.value, (int, float))
                    and not isinstance(kw.value.value, bool) and kw.value.value > limit
+                   for kw in node.keywords)
+
+    def statistic(self, node, statistic, source, parts):
+        """A value carrying a cross-row statistic of source, or None if not reported."""
+        # Training rows can still be split again, into fit and validation parts.
+        if source.partitions & (SPLIT_PARTITIONS - {"train"}):
+            return None
+        if "with_test" in source.partitions:
+            diagnostic = self.location(
+                node, "PG003", f"{statistic} is computed on data combined with the test file"
+            )
+            return self.value((source, *parts), test_statistics=(diagnostic,))
+        if not source.partitions - {"train"}:
+            diagnostic = self.location(
+                node, "PG003", f"{statistic} contributes a statistic computed before the split"
+            )
+            return self.value((source, *parts), statistics=(diagnostic,))
+        return None
+
+    @staticmethod
+    def expression_text(node, keyword):
+        """The source expression of a call's first argument or keyword, for matching."""
+        argument = node.args[0] if node.args else next(
+            (kw.value for kw in node.keywords if kw.arg == keyword), None)
+        return ast.dump(argument) if argument is not None else None
+
+    @staticmethod
+    def keyword_in(node, name, values):
+        return any(kw.arg == name and isinstance(kw.value, ast.Constant) and kw.value.value in values
                    for kw in node.keywords)
 
     @staticmethod
@@ -1053,9 +1194,14 @@ class Analyzer(ast.NodeVisitor):
             validation=nested,
         )
         self.groups.append(group)
-        for source in args:
+        features = frozenset().union(*(source.lineage for source in args[:-1]))
+        for position, source in enumerate(args):
+            target_only = len(args) > 1 and position == len(args) - 1
             for key in source.lineage:
-                self.diagnostics.update(self.fits.get(key, ()))
+                found = self.fits.get(key, ())
+                if target_only and key not in features:
+                    found = [diagnostic for diagnostic in found if diagnostic not in self.target_fits]
+                self.diagnostics.update(found)
                 if key in self.overlaps:
                     self.diagnostics.add(self.overlaps[key])
             self.diagnostics.update(source.statistics)

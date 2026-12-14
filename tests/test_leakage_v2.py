@@ -138,13 +138,23 @@ class PreprocessingGapTests(unittest.TestCase):
             model.fit(X, y)
         """), {(5, "PG003")})
 
-    def test_stateless_encoding_over_train_and_test_files_is_clean(self):
+    def test_dummy_encoding_over_train_and_test_files(self):
+        # get_dummies creates a column for every category in the rows, test rows included.
         self.assertEqual(findings("""\
             import pandas as pd
             train = pd.read_csv("train.csv")
             test = pd.read_csv("test.csv")
             full = pd.get_dummies(pd.concat([train, test]))
             X = full[:len(train)]
+            model.fit(X, y)
+        """), {(4, "PG002")})
+
+    def test_literal_mapping_over_train_and_test_files_is_clean(self):
+        self.assertEqual(findings("""\
+            import pandas as pd
+            full = pd.concat([pd.read_csv("train.csv"), pd.read_csv("test.csv")])
+            full["Sex"] = full["Sex"].map({"male": 0, "female": 1})
+            X = full[:891]
             model.fit(X, y)
         """), set())
 
