@@ -1,25 +1,20 @@
 """Command-line entry point and source loading."""
 
 import argparse
-import ast
-import io
 import json
 import os
 from pathlib import Path
 import re
 import sys
 import tokenize
-import warnings
 
-from .analyzer import Analyzer
+from .analyzer import RULE_CODE, Analyzer, parse, suppressions
 
 
 SUFFIXES = {".py", ".ipynb"}
 SKIP_DIRECTORIES = {"__pycache__", "build", "dist", "node_modules", "venv"}
 PYTHON_CELL_MAGICS = {"capture", "debug", "prun", "time", "timeit"}
 LINE_MAGIC = re.compile(r"^( *)(?:%[^%]|!|\?)")
-SUPPRESSION = re.compile(r"#\s*pipeguard:\s*ignore(?:\[([A-Za-z0-9,\s]*)\])?")
-RULE_CODE = re.compile(r"PG\d{3}")
 
 
 def python_notebook(notebook):
@@ -104,23 +99,8 @@ def directory_files(path, onerror):
                 yield Path(root) / name
 
 
-def suppressions(source):
-    """Map line numbers to suppressed codes; None suppresses every rule."""
-    found = {}
-    try:
-        for token in tokenize.generate_tokens(io.StringIO(source).readline):
-            if token.type == tokenize.COMMENT:
-                match = SUPPRESSION.search(token.string)
-                if match:
-                    codes = None if match[1] is None else set(RULE_CODE.findall(match[1].upper()))
-                    found[token.start[0]] = codes
-    except (tokenize.TokenError, SyntaxError):
-        pass
-    return found
-
-
 def scan(path, index_splits=()):
-    analyzer = Analyzer(index_splits)
+    analyzer = Analyzer(index_splits, path=path)
     errors = []
     ignored = {}
     complete = True
@@ -131,12 +111,7 @@ def scan(path, index_splits=()):
                 ignored[cell, line] = codes
             prefix = f"{path}:cell {cell}" if cell else str(path)
             try:
-                with warnings.catch_warnings():
-                    # Invalid escapes in the scanned code are not ours to report
-                    # (a DeprecationWarning before Python 3.12).
-                    warnings.simplefilter("ignore", SyntaxWarning)
-                    warnings.simplefilter("ignore", DeprecationWarning)
-                    tree = ast.parse(source, filename=prefix)
+                tree = parse(source, prefix)
             except (SyntaxError, ValueError) as error:
                 if isinstance(error, SyntaxError):
                     prefix += f":{error.lineno or 1}:{error.offset or 1}"
@@ -161,12 +136,26 @@ def scan(path, index_splits=()):
         complete = False
     if complete:
         analyzer.finish()
-    diagnostics = [
-        d for d in analyzer.diagnostics
-        if (d.cell, d.line) not in ignored
-        or (ignored[d.cell, d.line] is not None and d.code not in ignored[d.cell, d.line])
-    ]
-    return sorted(diagnostics), errors
+    def suppressed(diagnostic):
+        # Findings in imported modules follow the comments in those modules.
+        lines = (analyzer.project.suppressions.get(diagnostic.path, {})
+                 if diagnostic.path else ignored)
+        key = diagnostic.line if diagnostic.path else (diagnostic.cell, diagnostic.line)
+        return key in lines and (lines[key] is None or diagnostic.code in lines[key])
+
+    diagnostics = [d for d in analyzer.diagnostics if not suppressed(d)]
+    return sorted(diagnostics, key=lambda d: (d.path, d)), errors
+
+
+def describe(path, finding):
+    """One output line; findings in imported files name the call that reached them."""
+    if finding.path:
+        location = finding.path if Path(path).is_absolute() else os.path.relpath(finding.path)
+        suffix = f" (reached from {path}, {finding.via})" if finding.via else ""
+    else:
+        location = f"{path}:cell {finding.cell}" if finding.cell else str(path)
+        suffix = ""
+    return f"{location}:{finding.line}:{finding.column}: {finding.code} {finding.message}{suffix}"
 
 
 def main(argv=None):
@@ -193,8 +182,7 @@ def main(argv=None):
             diagnostics, errors = scan(path, options.index_split)
             diagnostics = [d for d in diagnostics if d.code not in ignored]
             for finding in diagnostics:
-                prefix = f"{path}:cell {finding.cell}" if finding.cell else str(path)
-                print(f"{prefix}:{finding.line}:{finding.column}: {finding.code} {finding.message}")
+                print(describe(path, finding))
             for error in errors:
                 print(error, file=sys.stderr)
             status = max(status, 2 if errors else int(bool(diagnostics)))

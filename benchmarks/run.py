@@ -34,18 +34,34 @@ def run(corpus, repeat=5):
     with TemporaryDirectory() as tmp:
         files = []
         for case in cases:
-            path = Path(tmp) / case['filename']
-            path.write_text(case['source'], encoding='utf-8')
-            files.append(path)
+            if 'files' in case:
+                # A multi-file case is a small project in its own directory; its
+                # entry file is scanned and findings in other files carry their path.
+                root = Path(tmp) / 'projects' / case['id']
+                for name, text in case['files'].items():
+                    target = root / name
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(text, encoding='utf-8')
+            else:
+                root = Path(tmp)
+                (root / case['filename']).write_text(case['source'], encoding='utf-8')
+            files.append((root, root / case['filename']))
         for _ in range(repeat):
             current = []
             start = perf_counter()
-            for case, path in zip(cases, files):
+            for case, (root, path) in zip(cases, files):
                 found, errors = scan(path, case['index_splits'])
                 if errors:
                     raise RuntimeError(f"{case['id']}: {errors}")
-                actual = {(d.cell, d.line, d.code) for d in found}
-                expected = {(d['cell'], d['line'], d['code']) for d in case['expected']}
+                actual = set()
+                for d in found:
+                    other = getattr(d, 'path', None)
+                    if other and Path(other) != path:
+                        actual.add((d.cell, d.line, d.code, Path(other).relative_to(root).as_posix()))
+                    else:
+                        actual.add((d.cell, d.line, d.code))
+                expected = {(d['cell'], d['line'], d['code'], *([d['file']] if 'file' in d else []))
+                            for d in case['expected']}
                 current.append(dict(id=case['id'], tier=case['tier'], expected=expected, actual=actual))
             timings.append(perf_counter()-start)
             if rows and rows != current:

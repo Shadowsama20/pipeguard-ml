@@ -99,16 +99,22 @@ class HelperTests(unittest.TestCase):
             c, d = split(prepare(Z))
         ''')
 
-    def test_decorated_and_default_wrappers_are_not_expanded(self):
+    def test_decorated_wrappers_are_not_expanded(self):
         self.assert_clean('''
             @replace_with_identity
             def prepare(data):
                 return S().fit_transform(data)
             a, b = split(prepare(X))
+        ''')
+
+    def test_default_arguments_are_expanded(self):
+        status, out, err = self.scan_py('''
             def defaults(data, scale=S()):
                 return scale.fit_transform(data)
             c, d = split(defaults(Z))
         ''')
+        self.assertEqual((status, err), (1, ""))
+        self.assertIn("case.py:4:12: PG001", out)
 
     def test_recursive_call_and_depth_guard(self):
         self.assert_clean('''
