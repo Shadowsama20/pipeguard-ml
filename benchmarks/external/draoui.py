@@ -2,7 +2,7 @@
 
 See PROTOCOL.md. The dataset is not bundled: clone
 https://github.com/smilevo/data-leakage-manifestation, extract data/files.rar
-into data/ (it holds RAR5; bsdtar or unrar can read it) and pass the clone's path.
+into data/ (RAR5: bsdtar -xf data/files.rar -C data, or unrar) and pass the clone's path.
 """
 
 import argparse
