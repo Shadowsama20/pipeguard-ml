@@ -2,12 +2,14 @@
 
 import argparse
 import ast
+import io
 import json
 import os
 from pathlib import Path
 import re
 import sys
 import tokenize
+import warnings
 
 from .analyzer import Analyzer
 
@@ -16,6 +18,20 @@ SUFFIXES = {".py", ".ipynb"}
 SKIP_DIRECTORIES = {"__pycache__", "build", "dist", "node_modules", "venv"}
 PYTHON_CELL_MAGICS = {"capture", "debug", "prun", "time", "timeit"}
 LINE_MAGIC = re.compile(r"^( *)(?:%[^%]|!|\?)")
+SUPPRESSION = re.compile(r"#\s*pipeguard:\s*ignore(?:\[([A-Za-z0-9,\s]*)\])?")
+RULE_CODE = re.compile(r"PG\d{3}")
+
+
+def python_notebook(notebook):
+    """Return False for notebooks whose metadata names another kernel language, such as R."""
+    metadata = notebook.get("metadata")
+    if not isinstance(metadata, dict):
+        return True
+    for section, field in (("kernelspec", "language"), ("language_info", "name")):
+        value = metadata.get(section)
+        if isinstance(value, dict) and isinstance(value.get(field), str):
+            return value[field].lower().startswith("python")
+    return True
 
 
 def sources(path):
@@ -27,6 +43,8 @@ def sources(path):
     notebook = json.loads(path.read_text(encoding="utf-8-sig"))
     if not isinstance(notebook, dict) or not isinstance(notebook.get("cells"), list):
         raise ValueError("expected a notebook with a cells array")
+    if not python_notebook(notebook):
+        return
     for number, cell in enumerate(notebook["cells"], 1):
         if not isinstance(cell, dict):
             raise ValueError(f"cell {number} must be an object")
@@ -86,15 +104,39 @@ def directory_files(path, onerror):
                 yield Path(root) / name
 
 
+def suppressions(source):
+    """Map line numbers to suppressed codes; None suppresses every rule."""
+    found = {}
+    try:
+        for token in tokenize.generate_tokens(io.StringIO(source).readline):
+            if token.type == tokenize.COMMENT:
+                match = SUPPRESSION.search(token.string)
+                if match:
+                    codes = None if match[1] is None else set(RULE_CODE.findall(match[1].upper()))
+                    found[token.start[0]] = codes
+    except (tokenize.TokenError, SyntaxError):
+        pass
+    return found
+
+
 def scan(path, index_splits=()):
     analyzer = Analyzer(index_splits)
     errors = []
+    ignored = {}
+    complete = True
     try:
         for cell, source in sources(path):
             analyzer.cell = cell
+            for line, codes in suppressions(source).items():
+                ignored[cell, line] = codes
             prefix = f"{path}:cell {cell}" if cell else str(path)
             try:
-                tree = ast.parse(source, filename=prefix)
+                with warnings.catch_warnings():
+                    # Invalid escapes in the scanned code are not ours to report
+                    # (a DeprecationWarning before Python 3.12).
+                    warnings.simplefilter("ignore", SyntaxWarning)
+                    warnings.simplefilter("ignore", DeprecationWarning)
+                    tree = ast.parse(source, filename=prefix)
             except (SyntaxError, ValueError) as error:
                 if isinstance(error, SyntaxError):
                     prefix += f":{error.lineno or 1}:{error.offset or 1}"
@@ -112,10 +154,19 @@ def scan(path, index_splits=()):
                 # An interrupted visit can leave scope state inconsistent, so
                 # keep earlier findings but stop analyzing this file.
                 errors.append(f"{prefix}: too deeply nested to analyze")
+                complete = False
                 break
     except (OSError, ValueError, SyntaxError) as error:
         errors.append(f"{path}: {error}")
-    return sorted(analyzer.diagnostics), errors
+        complete = False
+    if complete:
+        analyzer.finish()
+    diagnostics = [
+        d for d in analyzer.diagnostics
+        if (d.cell, d.line) not in ignored
+        or (ignored[d.cell, d.line] is not None and d.code not in ignored[d.cell, d.line])
+    ]
+    return sorted(diagnostics), errors
 
 
 def main(argv=None):
@@ -125,7 +176,14 @@ def main(argv=None):
         "--index-split", action="append", default=[], metavar="MODULE.FUNCTION",
         help="recognize an imported helper that takes X and returns train and test indices",
     )
+    parser.add_argument(
+        "--ignore", action="append", default=[], metavar="CODE",
+        help="skip a rule everywhere, for example --ignore PG006 (repeatable)",
+    )
     options = parser.parse_args(argv)
+    ignored = {code.upper() for code in options.ignore}
+    if any(not RULE_CODE.fullmatch(code) for code in ignored):
+        parser.error("--ignore requires rule codes such as PG006")
     if any("." not in name or not all(part.isidentifier() for part in name.split("."))
            for name in options.index_split):
         parser.error("--index-split requires a fully qualified module and function")
@@ -133,6 +191,7 @@ def main(argv=None):
     try:
         for path in discover(options.paths):
             diagnostics, errors = scan(path, options.index_split)
+            diagnostics = [d for d in diagnostics if d.code not in ignored]
             for finding in diagnostics:
                 prefix = f"{path}:cell {finding.cell}" if finding.cell else str(path)
                 print(f"{prefix}:{finding.line}:{finding.column}: {finding.code} {finding.message}")
