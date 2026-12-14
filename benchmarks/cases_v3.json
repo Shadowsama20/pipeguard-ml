@@ -1,0 +1,769 @@
+[
+  {
+    "id": "ms_prepare_before_split",
+    "tier": "core",
+    "category": "PG001",
+    "rationale": "A multi-statement helper fits a scaler on all rows before the split.",
+    "filename": "train.py",
+    "files": {
+      "train.py": "from sklearn.model_selection import train_test_split as split\nfrom sklearn.preprocessing import StandardScaler\ndef prepare(df):\n    df = df.dropna()\n    scaler = StandardScaler()\n    return scaler.fit_transform(df)\nX = prepare(raw)\nX_train, X_test = split(X)\n"
+    },
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 6,
+        "code": "PG001"
+      }
+    ]
+  },
+  {
+    "id": "ms_prepare_train_only",
+    "tier": "core",
+    "category": "clean",
+    "rationale": "The same helper applied to the training part after the split.",
+    "filename": "train.py",
+    "files": {
+      "train.py": "from sklearn.model_selection import train_test_split as split\nfrom sklearn.preprocessing import StandardScaler\ndef prepare(df):\n    df = df.dropna()\n    scaler = StandardScaler()\n    return scaler.fit_transform(df)\nX_train, X_test = split(raw)\nX_train = prepare(X_train)\n"
+    },
+    "index_splits": [],
+    "expected": []
+  },
+  {
+    "id": "ms_prepare_on_test",
+    "tier": "core",
+    "category": "PG002",
+    "rationale": "The helper fits on the test part.",
+    "filename": "train.py",
+    "files": {
+      "train.py": "from sklearn.model_selection import train_test_split as split\nfrom sklearn.preprocessing import StandardScaler\ndef prepare(df):\n    df = df.dropna()\n    scaler = StandardScaler()\n    return scaler.fit_transform(df)\nX_train, X_test = split(raw)\nX_test = prepare(X_test)\n"
+    },
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 6,
+        "code": "PG002"
+      }
+    ]
+  },
+  {
+    "id": "ms_inplace_impute_before_split",
+    "tier": "core",
+    "category": "PG003",
+    "rationale": "A helper imputes its argument in place with the global mean.",
+    "filename": "train.py",
+    "files": {
+      "train.py": "from sklearn.model_selection import train_test_split as split\ndef impute(df):\n    df.fillna(df.mean(), inplace=True)\n    print(\"imputed\")\nimpute(data)\ntrain, test = split(data)\n"
+    },
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 3,
+        "code": "PG003"
+      }
+    ]
+  },
+  {
+    "id": "ms_inplace_impute_after_split",
+    "tier": "core",
+    "category": "clean",
+    "rationale": "In-place imputation of the training part only.",
+    "filename": "train.py",
+    "files": {
+      "train.py": "from sklearn.model_selection import train_test_split as split\ndef impute(df):\n    df.fillna(df.mean(), inplace=True)\n    print(\"imputed\")\ntrain, test = split(data)\nimpute(train)\n"
+    },
+    "index_splits": [],
+    "expected": []
+  },
+  {
+    "id": "ms_column_assignment_before_split",
+    "tier": "core",
+    "category": "PG003",
+    "rationale": "A helper standardizes a column of its argument with global statistics.",
+    "filename": "train.py",
+    "files": {
+      "train.py": "from sklearn.model_selection import train_test_split as split\ndef add_score(df):\n    centered = df[\"x\"] - df[\"x\"].mean()\n    df[\"z\"] = centered / 2\nadd_score(frame)\ntrain, test = split(frame)\n"
+    },
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 3,
+        "code": "PG003"
+      }
+    ]
+  },
+  {
+    "id": "ms_constant_flag_clean",
+    "tier": "core",
+    "category": "clean",
+    "rationale": "fit=True only for the training call; the test call takes the transform branch.",
+    "filename": "train.py",
+    "files": {
+      "train.py": "from sklearn.model_selection import train_test_split as split\nfrom sklearn.preprocessing import StandardScaler\ndef preprocess(df, scaler, fit=False):\n    if fit:\n        return scaler.fit_transform(df)\n    return scaler.transform(df)\nscaler = StandardScaler()\nX_train, X_test = split(X)\nX_train = preprocess(X_train, scaler, fit=True)\nX_test = preprocess(X_test, scaler)\n"
+    },
+    "index_splits": [],
+    "expected": []
+  },
+  {
+    "id": "ms_constant_flag_leak",
+    "tier": "core",
+    "category": "PG002",
+    "rationale": "fit=True passed for the test part.",
+    "filename": "train.py",
+    "files": {
+      "train.py": "from sklearn.model_selection import train_test_split as split\nfrom sklearn.preprocessing import StandardScaler\ndef preprocess(df, scaler, fit=False):\n    if fit:\n        return scaler.fit_transform(df)\n    return scaler.transform(df)\nscaler = StandardScaler()\nX_train, X_test = split(X)\nX_train = preprocess(X_train, scaler, fit=True)\nX_test = preprocess(X_test, scaler, fit=True)\n"
+    },
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 5,
+        "code": "PG002"
+      }
+    ]
+  },
+  {
+    "id": "ms_split_helper_after_imputation",
+    "tier": "core",
+    "category": "PG003",
+    "rationale": "A multi-statement split helper receives globally imputed data.",
+    "filename": "train.py",
+    "files": {
+      "train.py": "from sklearn.model_selection import train_test_split as split\ndef make_split(df):\n    df = df.sample(frac=1.0, random_state=0)\n    train, test = split(df, test_size=0.2)\n    return train, test\ndata = data.fillna(data.median())\ntrain, test = make_split(data)\n"
+    },
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 6,
+        "code": "PG003"
+      }
+    ]
+  },
+  {
+    "id": "ms_three_level_chain",
+    "tier": "core",
+    "category": "PG001",
+    "rationale": "The fit happens three calls deep.",
+    "filename": "train.py",
+    "files": {
+      "train.py": "from sklearn.model_selection import train_test_split as split\nfrom sklearn.preprocessing import MinMaxScaler\ndef scale(df):\n    scaler = MinMaxScaler()\n    return scaler.fit_transform(df)\ndef features(df):\n    df = df.drop(columns=[\"id\"])\n    return scale(df)\ndef build(df):\n    cleaned = df.dropna()\n    return features(cleaned)\nX_train, X_test = split(build(raw))\n"
+    },
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 5,
+        "code": "PG001"
+      }
+    ]
+  },
+  {
+    "id": "ms_recursion_clean",
+    "tier": "core",
+    "category": "clean",
+    "rationale": "A recursive helper must not hang or report.",
+    "filename": "train.py",
+    "files": {
+      "train.py": "from sklearn.model_selection import train_test_split as split\ndef unwrap(x, depth):\n    if depth:\n        return unwrap(x, depth - 1)\n    return x\nX = unwrap(data, 3)\nX_train, X_test = split(X)\n"
+    },
+    "index_splits": [],
+    "expected": []
+  },
+  {
+    "id": "ms_default_parameter",
+    "tier": "core",
+    "category": "PG001",
+    "rationale": "A helper with a default parameter.",
+    "filename": "train.py",
+    "files": {
+      "train.py": "from sklearn.model_selection import train_test_split as split\nfrom sklearn.preprocessing import StandardScaler\ndef standardize(df, with_mean=True):\n    scaler = StandardScaler(with_mean=with_mean)\n    out = scaler.fit_transform(df)\n    return out\nX_train, X_test = split(standardize(X))\n"
+    },
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 5,
+        "code": "PG001"
+      }
+    ]
+  },
+  {
+    "id": "ms_eval_helper_two_models",
+    "tier": "core",
+    "category": "PG006",
+    "rationale": "An evaluation helper scores two models on the test set; reported at the second call.",
+    "filename": "train.py",
+    "files": {
+      "train.py": "from sklearn.metrics import accuracy_score\nfrom sklearn.model_selection import train_test_split as split\ndef evaluate(model, X, y):\n    predictions = model.predict(X)\n    return accuracy_score(y, predictions)\nX_train, X_test, y_train, y_test = split(X, y)\nlr.fit(X_train, y_train)\nrf.fit(X_train, y_train)\nprint(evaluate(lr, X_test, y_test))\nprint(evaluate(rf, X_test, y_test))\n"
+    },
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 10,
+        "code": "PG006"
+      }
+    ]
+  },
+  {
+    "id": "ms_eval_helper_once",
+    "tier": "core",
+    "category": "clean",
+    "rationale": "The evaluation helper scores one model once.",
+    "filename": "train.py",
+    "files": {
+      "train.py": "from sklearn.metrics import accuracy_score\nfrom sklearn.model_selection import train_test_split as split\ndef evaluate(model, X, y):\n    predictions = model.predict(X)\n    return accuracy_score(y, predictions)\nX_train, X_test, y_train, y_test = split(X, y)\nmodel.fit(X_train, y_train)\nprint(evaluate(model, X_test, y_test))\n"
+    },
+    "index_splits": [],
+    "expected": []
+  },
+  {
+    "id": "ms_compare_helper_full_data",
+    "tier": "core",
+    "category": "PG006",
+    "rationale": "A helper splits its argument and compares models in a loop; called with all data.",
+    "filename": "train.py",
+    "files": {
+      "train.py": "from sklearn.model_selection import train_test_split as split\ndef compare(models, X, y):\n    X_tr, X_te, y_tr, y_te = split(X, y)\n    for m in models:\n        m.fit(X_tr, y_tr)\n        print(m.score(X_te, y_te))\ncompare([lr, rf], X, y)\n"
+    },
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 6,
+        "code": "PG006"
+      }
+    ]
+  },
+  {
+    "id": "ms_compare_helper_on_train",
+    "tier": "core",
+    "category": "clean",
+    "rationale": "The same helper called with the training part tunes on a validation split; the test set is used once.",
+    "filename": "train.py",
+    "files": {
+      "train.py": "from sklearn.model_selection import train_test_split as split\ndef compare(models, X, y):\n    X_tr, X_te, y_tr, y_te = split(X, y)\n    for m in models:\n        m.fit(X_tr, y_tr)\n        print(m.score(X_te, y_te))\nX_train, X_test, y_train, y_test = split(X, y)\ncompare([lr, rf], X_train, y_train)\nfinal.fit(X_train, y_train)\nprint(final.score(X_test, y_test))\n"
+    },
+    "index_splits": [],
+    "expected": []
+  },
+  {
+    "id": "ms_defined_not_called_clean",
+    "tier": "core",
+    "category": "clean",
+    "rationale": "An uncalled helper that splits a parameter stays a validation split.",
+    "filename": "train.py",
+    "files": {
+      "train.py": "from sklearn.model_selection import train_test_split as split\ndef compare(models, X, y):\n    X_tr, X_te, y_tr, y_te = split(X, y)\n    for m in models:\n        m.fit(X_tr, y_tr)\n        print(m.score(X_te, y_te))\n"
+    },
+    "index_splits": [],
+    "expected": []
+  },
+  {
+    "id": "ms_balance_helper",
+    "tier": "core",
+    "category": "PG005",
+    "rationale": "An oversampling helper applied before the split.",
+    "filename": "train.py",
+    "files": {
+      "train.py": "from imblearn.over_sampling import SMOTE\nfrom sklearn.model_selection import train_test_split as split\ndef balance(X, y):\n    sampler = SMOTE(random_state=0)\n    return sampler.fit_resample(X, y)\nX, y = balance(X, y)\nX_train, X_test, y_train, y_test = split(X, y)\n"
+    },
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 5,
+        "code": "PG005"
+      }
+    ]
+  },
+  {
+    "id": "ms_inline_splitter_next",
+    "tier": "core",
+    "category": "PG001",
+    "rationale": "next(ShuffleSplit(...).split(X)) is a single holdout split.",
+    "filename": "train.py",
+    "files": {
+      "train.py": "from sklearn.model_selection import ShuffleSplit\nfrom sklearn.preprocessing import StandardScaler\nX = StandardScaler().fit_transform(X)\ntrain_idx, test_idx = next(ShuffleSplit(n_splits=1, test_size=0.2).split(X))\nX_train, X_test = X[train_idx], X[test_idx]\n"
+    },
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 3,
+        "code": "PG001"
+      }
+    ]
+  },
+  {
+    "id": "xf_sibling_import_leak",
+    "tier": "core",
+    "category": "PG001",
+    "rationale": "A helper imported from a sibling module fits before the split.",
+    "filename": "train.py",
+    "files": {
+      "features.py": "from sklearn.preprocessing import StandardScaler\ndef prepare(df):\n    df = df.dropna()\n    scaler = StandardScaler()\n    return scaler.fit_transform(df)\n",
+      "train.py": "from features import prepare\nfrom sklearn.model_selection import train_test_split as split\nX = prepare(raw)\nX_train, X_test = split(X)\n"
+    },
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 5,
+        "code": "PG001",
+        "file": "features.py"
+      }
+    ]
+  },
+  {
+    "id": "xf_package_import_clean",
+    "tier": "core",
+    "category": "clean",
+    "rationale": "Package helper applied to the training part only.",
+    "filename": "train.py",
+    "files": {
+      "src/__init__.py": "\n",
+      "src/features.py": "from sklearn.preprocessing import StandardScaler\ndef prepare(df):\n    df = df.dropna()\n    scaler = StandardScaler()\n    return scaler.fit_transform(df)\n",
+      "train.py": "from sklearn.model_selection import train_test_split as split\nfrom src.features import prepare\nX_train, X_test = split(raw)\nX_train = prepare(X_train)\n"
+    },
+    "index_splits": [],
+    "expected": []
+  },
+  {
+    "id": "xf_package_import_leak",
+    "tier": "core",
+    "category": "PG001",
+    "rationale": "Package helper applied before the split.",
+    "filename": "train.py",
+    "files": {
+      "src/__init__.py": "\n",
+      "src/features.py": "from sklearn.preprocessing import StandardScaler\ndef prepare(df):\n    df = df.dropna()\n    scaler = StandardScaler()\n    return scaler.fit_transform(df)\n",
+      "train.py": "from sklearn.model_selection import train_test_split as split\nfrom src.features import prepare\nX_train, X_test = split(prepare(raw))\n"
+    },
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 5,
+        "code": "PG001",
+        "file": "src/features.py"
+      }
+    ]
+  },
+  {
+    "id": "xf_module_alias",
+    "tier": "core",
+    "category": "PG001",
+    "rationale": "import package.module as alias, then alias.function().",
+    "filename": "train.py",
+    "files": {
+      "src/__init__.py": "\n",
+      "src/features.py": "from sklearn.preprocessing import StandardScaler\ndef prepare(df):\n    df = df.dropna()\n    scaler = StandardScaler()\n    return scaler.fit_transform(df)\n",
+      "train.py": "import src.features as feats\nfrom sklearn.model_selection import train_test_split as split\nX = feats.prepare(raw)\nX_train, X_test = split(X)\n"
+    },
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 5,
+        "code": "PG001",
+        "file": "src/features.py"
+      }
+    ]
+  },
+  {
+    "id": "xf_relative_import",
+    "tier": "core",
+    "category": "PG001",
+    "rationale": "A relative import inside a package.",
+    "filename": "src/pipeline.py",
+    "files": {
+      "src/__init__.py": "\n",
+      "src/features.py": "from sklearn.preprocessing import StandardScaler\ndef prepare(df):\n    df = df.dropna()\n    scaler = StandardScaler()\n    return scaler.fit_transform(df)\n",
+      "src/pipeline.py": "from sklearn.model_selection import train_test_split as split\nfrom .features import prepare\ndef run(raw):\n    X = prepare(raw)\n    return split(X)\nX_train, X_test = run(data)\n"
+    },
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 5,
+        "code": "PG001",
+        "file": "src/features.py"
+      }
+    ]
+  },
+  {
+    "id": "xf_chain_three_files",
+    "tier": "core",
+    "category": "PG001",
+    "rationale": "train.py -> pipeline.py -> features.py.",
+    "filename": "train.py",
+    "files": {
+      "features.py": "from sklearn.preprocessing import StandardScaler\ndef prepare(df):\n    df = df.dropna()\n    scaler = StandardScaler()\n    return scaler.fit_transform(df)\n",
+      "pipeline.py": "from features import prepare\ndef build(raw):\n    cleaned = raw.drop(columns=[\"id\"])\n    return prepare(cleaned)\n",
+      "train.py": "from pipeline import build\nfrom sklearn.model_selection import train_test_split as split\nX_train, X_test = split(build(data))\n"
+    },
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 5,
+        "code": "PG001",
+        "file": "features.py"
+      }
+    ]
+  },
+  {
+    "id": "xf_custom_splitter_leak",
+    "tier": "core",
+    "category": "PG001",
+    "rationale": "A project splitter wrapping GroupShuffleSplit, with a scaler fitted before it.",
+    "filename": "train.py",
+    "files": {
+      "src/__init__.py": "\n",
+      "src/splitting.py": "from sklearn.model_selection import GroupShuffleSplit\ndef group_split(X, y, groups):\n    if groups.isna().any():\n        raise ValueError(\"missing groups\")\n    train, test = next(GroupShuffleSplit(n_splits=1, test_size=0.2).split(X, y, groups))\n    return train, test\n",
+      "train.py": "from sklearn.preprocessing import StandardScaler\nfrom src.splitting import group_split\nX = StandardScaler().fit_transform(X)\ntrain, test = group_split(X, y, groups)\nX_train, X_test = X[train], X[test]\n"
+    },
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 3,
+        "code": "PG001"
+      }
+    ]
+  },
+  {
+    "id": "xf_custom_splitter_clean",
+    "tier": "core",
+    "category": "clean",
+    "rationale": "The project splitter used correctly: fit on the training rows only.",
+    "filename": "train.py",
+    "files": {
+      "src/__init__.py": "\n",
+      "src/splitting.py": "from sklearn.model_selection import GroupShuffleSplit\ndef group_split(X, y, groups):\n    if groups.isna().any():\n        raise ValueError(\"missing groups\")\n    train, test = next(GroupShuffleSplit(n_splits=1, test_size=0.2).split(X, y, groups))\n    return train, test\n",
+      "train.py": "from sklearn.preprocessing import StandardScaler\nfrom src.splitting import group_split\ntrain, test = group_split(X, y, groups)\nscaler = StandardScaler().fit(X.iloc[train])\nX_train = scaler.transform(X.iloc[train])\nX_test = scaler.transform(X.iloc[test])\nmodel.fit(X_train, y.iloc[train])\nprint(model.score(X_test, y.iloc[test]))\n"
+    },
+    "index_splits": [],
+    "expected": []
+  },
+  {
+    "id": "xf_custom_splitter_test_fit",
+    "tier": "core",
+    "category": "PG002",
+    "rationale": "The project splitter, then a scaler fitted on the test rows.",
+    "filename": "train.py",
+    "files": {
+      "src/__init__.py": "\n",
+      "src/splitting.py": "from sklearn.model_selection import GroupShuffleSplit\ndef group_split(X, y, groups):\n    if groups.isna().any():\n        raise ValueError(\"missing groups\")\n    train, test = next(GroupShuffleSplit(n_splits=1, test_size=0.2).split(X, y, groups))\n    return train, test\n",
+      "train.py": "from sklearn.preprocessing import StandardScaler\nfrom src.splitting import group_split\ntrain, test = group_split(X, y, groups)\nscaler = StandardScaler().fit(X.iloc[test])\n"
+    },
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 4,
+        "code": "PG002"
+      }
+    ]
+  },
+  {
+    "id": "xf_eval_helper_two_models",
+    "tier": "core",
+    "category": "PG006",
+    "rationale": "An imported evaluation helper scores two models on the test set.",
+    "filename": "train.py",
+    "files": {
+      "evaluation.py": "from sklearn.metrics import f1_score\ndef report(model, X, y):\n    predictions = model.predict(X)\n    return f1_score(y, predictions)\n",
+      "train.py": "from evaluation import report\nfrom sklearn.model_selection import train_test_split as split\nX_train, X_test, y_train, y_test = split(X, y)\nlr.fit(X_train, y_train)\nsvm.fit(X_train, y_train)\nprint(report(lr, X_test, y_test))\nprint(report(svm, X_test, y_test))\n"
+    },
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 7,
+        "code": "PG006"
+      }
+    ]
+  },
+  {
+    "id": "xf_eval_helper_loop",
+    "tier": "core",
+    "category": "PG006",
+    "rationale": "An imported evaluation helper called in a selection loop.",
+    "filename": "train.py",
+    "files": {
+      "evaluation.py": "from sklearn.metrics import f1_score\ndef report(model, X, y):\n    predictions = model.predict(X)\n    return f1_score(y, predictions)\n",
+      "train.py": "from evaluation import report\nfrom sklearn.model_selection import train_test_split as split\nX_train, X_test, y_train, y_test = split(X, y)\nfor c in [0.1, 1, 10]:\n    model = LogisticRegression(C=c).fit(X_train, y_train)\n    print(c, report(model, X_test, y_test))\n"
+    },
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 6,
+        "code": "PG006"
+      }
+    ]
+  },
+  {
+    "id": "xf_eval_helper_once",
+    "tier": "core",
+    "category": "clean",
+    "rationale": "An imported evaluation helper used once.",
+    "filename": "train.py",
+    "files": {
+      "evaluation.py": "from sklearn.metrics import f1_score\ndef report(model, X, y):\n    predictions = model.predict(X)\n    return f1_score(y, predictions)\n",
+      "train.py": "from evaluation import report\nfrom sklearn.model_selection import train_test_split as split\nX_train, X_test, y_train, y_test = split(X, y)\nmodel.fit(X_train, y_train)\nprint(report(model, X_test, y_test))\n"
+    },
+    "index_splits": [],
+    "expected": []
+  },
+  {
+    "id": "xf_balance_helper",
+    "tier": "core",
+    "category": "PG005",
+    "rationale": "An imported oversampling helper applied before the split.",
+    "filename": "train.py",
+    "files": {
+      "sampling.py": "from imblearn.over_sampling import RandomOverSampler\ndef balance(X, y):\n    sampler = RandomOverSampler()\n    X_res, y_res = sampler.fit_resample(X, y)\n    return X_res, y_res\n",
+      "train.py": "from sampling import balance\nfrom sklearn.model_selection import train_test_split as split\nX, y = balance(X, y)\nX_train, X_test, y_train, y_test = split(X, y)\n"
+    },
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 4,
+        "code": "PG005",
+        "file": "sampling.py"
+      }
+    ]
+  },
+  {
+    "id": "xf_constant_flag_clean",
+    "tier": "core",
+    "category": "clean",
+    "rationale": "fit_dv=True only for the training part (DictVectorizer pattern).",
+    "filename": "train.py",
+    "files": {
+      "preprocess.py": "from sklearn.feature_extraction import DictVectorizer\ndef transform(df, dv, fit_dv=False):\n    dicts = df[[\"PU\", \"DO\"]].to_dict(orient=\"records\")\n    if fit_dv:\n        X = dv.fit_transform(dicts)\n    else:\n        X = dv.transform(dicts)\n    return X, dv\n",
+      "train.py": "from sklearn.feature_extraction import DictVectorizer\nfrom sklearn.model_selection import train_test_split as split\nfrom preprocess import transform\ntrain, test = split(df)\ndv = DictVectorizer()\nX_train, dv = transform(train, dv, fit_dv=True)\nX_test, _ = transform(test, dv, fit_dv=False)\n"
+    },
+    "index_splits": [],
+    "expected": []
+  },
+  {
+    "id": "xf_constant_flag_leak",
+    "tier": "core",
+    "category": "PG002",
+    "rationale": "fit_dv=True passed for the test part.",
+    "filename": "train.py",
+    "files": {
+      "preprocess.py": "from sklearn.feature_extraction import DictVectorizer\ndef transform(df, dv, fit_dv=False):\n    dicts = df[[\"PU\", \"DO\"]].to_dict(orient=\"records\")\n    if fit_dv:\n        X = dv.fit_transform(dicts)\n    else:\n        X = dv.transform(dicts)\n    return X, dv\n",
+      "train.py": "from sklearn.feature_extraction import DictVectorizer\nfrom sklearn.model_selection import train_test_split as split\nfrom preprocess import transform\ntrain, test = split(df)\ndv = DictVectorizer()\nX_test, dv = transform(test, dv, fit_dv=True)\n"
+    },
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 5,
+        "code": "PG002",
+        "file": "preprocess.py"
+      }
+    ]
+  },
+  {
+    "id": "xf_inplace_helper",
+    "tier": "core",
+    "category": "PG003",
+    "rationale": "An imported cleaning helper mutates the caller's frame with global medians.",
+    "filename": "train.py",
+    "files": {
+      "cleaning.py": "def fill_missing(df, columns):\n    for column in columns:\n        df[column] = df[column].fillna(df[column].median())\n",
+      "train.py": "from cleaning import fill_missing\nfrom sklearn.model_selection import train_test_split as split\nfill_missing(data, [\"age\", \"fare\"])\ntrain, test = split(data)\n"
+    },
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 3,
+        "code": "PG003",
+        "file": "cleaning.py"
+      }
+    ]
+  },
+  {
+    "id": "xf_module_level_state",
+    "tier": "core",
+    "category": "PG001",
+    "rationale": "A module-level scaler fitted inside an imported helper.",
+    "filename": "train.py",
+    "files": {
+      "features.py": "from sklearn.preprocessing import StandardScaler\nSCALER = StandardScaler()\ndef fit_features(df):\n    out = SCALER.fit_transform(df)\n    return out\n",
+      "train.py": "from features import fit_features\nfrom sklearn.model_selection import train_test_split as split\nX_train, X_test = split(fit_features(data))\n"
+    },
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 4,
+        "code": "PG001",
+        "file": "features.py"
+      }
+    ]
+  },
+  {
+    "id": "xf_notebook_import",
+    "tier": "core",
+    "category": "PG001",
+    "rationale": "A notebook imports a project helper.",
+    "filename": "analysis.ipynb",
+    "files": {
+      "features.py": "from sklearn.preprocessing import StandardScaler\ndef prepare(df):\n    df = df.dropna()\n    scaler = StandardScaler()\n    return scaler.fit_transform(df)\n",
+      "analysis.ipynb": "{\n  \"cells\": [\n    {\n      \"cell_type\": \"code\",\n      \"source\": \"from features import prepare\\nfrom sklearn.model_selection import train_test_split as split\"\n    },\n    {\n      \"cell_type\": \"code\",\n      \"source\": \"X = prepare(raw)\"\n    },\n    {\n      \"cell_type\": \"code\",\n      \"source\": \"X_train, X_test = split(X)\"\n    }\n  ]\n}\n"
+    },
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 5,
+        "code": "PG001",
+        "file": "features.py"
+      }
+    ]
+  },
+  {
+    "id": "xf_unresolved_import_clean",
+    "tier": "core",
+    "category": "clean",
+    "rationale": "An import that cannot be found is treated as opaque.",
+    "filename": "train.py",
+    "files": {
+      "train.py": "from missing_module import prepare\nfrom sklearn.model_selection import train_test_split as split\nX_train, X_test = split(prepare(raw))\n"
+    },
+    "index_splits": [],
+    "expected": []
+  },
+  {
+    "id": "xf_circular_import_clean",
+    "tier": "core",
+    "category": "clean",
+    "rationale": "Modules that import each other must not loop.",
+    "filename": "train.py",
+    "files": {
+      "a.py": "from b import helper_b\ndef helper_a(x):\n    return helper_b(x)\n",
+      "b.py": "from a import helper_a\ndef helper_b(x):\n    y = x.copy()\n    return helper_a(y)\n",
+      "train.py": "from a import helper_a\nfrom sklearn.model_selection import train_test_split as split\nX_train, X_test = split(helper_a(raw))\n"
+    },
+    "index_splits": [],
+    "expected": []
+  },
+  {
+    "id": "xf_suppressed_in_module",
+    "tier": "core",
+    "category": "clean",
+    "rationale": "A finding inside the imported module is suppressed there.",
+    "filename": "train.py",
+    "files": {
+      "features.py": "from sklearn.preprocessing import StandardScaler\ndef prepare(df):\n    df = df.dropna()\n    scaler = StandardScaler()\n    return scaler.fit_transform(df)  # pipeguard: ignore[PG001]\n",
+      "train.py": "from features import prepare\nfrom sklearn.model_selection import train_test_split as split\nX_train, X_test = split(prepare(raw))\n"
+    },
+    "index_splits": [],
+    "expected": []
+  },
+  {
+    "id": "challenge_class_method",
+    "tier": "challenge",
+    "category": "PG001",
+    "rationale": "A project transformer class fits inside a method.",
+    "filename": "train.py",
+    "files": {
+      "features.py": "from sklearn.preprocessing import StandardScaler\nclass Prep:\n    def __init__(self):\n        self.scaler = StandardScaler()\n    def fit_transform(self, df):\n        return self.scaler.fit_transform(df)\n",
+      "train.py": "from features import Prep\nfrom sklearn.model_selection import train_test_split as split\nX_train, X_test = split(Prep().fit_transform(raw))\n"
+    },
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 6,
+        "code": "PG001",
+        "file": "features.py"
+      }
+    ]
+  },
+  {
+    "id": "challenge_dispatch_table",
+    "tier": "challenge",
+    "category": "PG001",
+    "rationale": "A function chosen from a dictionary.",
+    "filename": "train.py",
+    "files": {
+      "train.py": "from sklearn.model_selection import train_test_split as split\nfrom sklearn.preprocessing import StandardScaler\ndef scale(df):\n    scaler = StandardScaler()\n    return scaler.fit_transform(df)\nSTEPS = {\"scale\": scale}\nX_train, X_test = split(STEPS[\"scale\"](raw))\n"
+    },
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 5,
+        "code": "PG001"
+      }
+    ]
+  },
+  {
+    "id": "challenge_partial",
+    "tier": "challenge",
+    "category": "PG001",
+    "rationale": "functools.partial around a helper.",
+    "filename": "train.py",
+    "files": {
+      "train.py": "from functools import partial\nfrom sklearn.model_selection import train_test_split as split\nfrom sklearn.preprocessing import StandardScaler\ndef scale(df, with_std):\n    scaler = StandardScaler(with_std=with_std)\n    return scaler.fit_transform(df)\nscale_all = partial(scale, with_std=True)\nX_train, X_test = split(scale_all(raw))\n"
+    },
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 6,
+        "code": "PG001"
+      }
+    ]
+  },
+  {
+    "id": "challenge_decorated_helper",
+    "tier": "challenge",
+    "category": "PG001",
+    "rationale": "A helper wrapped by a project decorator.",
+    "filename": "train.py",
+    "files": {
+      "train.py": "from sklearn.model_selection import train_test_split as split\nfrom sklearn.preprocessing import StandardScaler\ndef logged(function):\n    return function\n@logged\ndef scale(df):\n    scaler = StandardScaler()\n    return scaler.fit_transform(df)\nX_train, X_test = split(scale(raw))\n"
+    },
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 8,
+        "code": "PG001"
+      }
+    ]
+  },
+  {
+    "id": "challenge_star_args",
+    "tier": "challenge",
+    "category": "PG001",
+    "rationale": "Arguments passed with unpacking.",
+    "filename": "train.py",
+    "files": {
+      "train.py": "from sklearn.model_selection import train_test_split as split\nfrom sklearn.preprocessing import StandardScaler\ndef scale(df):\n    scaler = StandardScaler()\n    return scaler.fit_transform(df)\nargs = (raw,)\nX_train, X_test = split(scale(*args))\n"
+    },
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 5,
+        "code": "PG001"
+      }
+    ]
+  }
+]
