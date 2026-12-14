@@ -1,6 +1,6 @@
 # pipeguard-ml
 
-Pipeguard is a zero-runtime-dependency AST linter for data leakage in scikit-learn and pandas workflows. It covers the three leakage types described by Yang et al. (ASE 2022): preprocessing leakage, overlap leakage and multi-test leakage. It scans Python scripts and Jupyter notebooks without importing their dependencies or executing their code.
+Pipeguard is a zero-runtime-dependency AST linter for data leakage in scikit-learn and pandas workflows. It covers the three leakage types described by Yang et al. (ASE 2022): preprocessing leakage, overlap leakage and multi-test leakage. It scans Python scripts and Jupyter notebooks without importing their dependencies or executing their code. On notebooks labelled by other researchers it found 79% of preprocessing leaks, and 15% of its reports were false alarms; see [Accuracy on labelled notebooks](#accuracy-on-labelled-notebooks).
 
 ## Install and run
 
@@ -19,14 +19,16 @@ The distribution name is `pipeguard-ml`. The installed command is `pipeguard`.
 
 | Code | Reports |
 | --- | --- |
-| PG001 | A supported scikit-learn preprocessor learns from data that flows into a later recognized split. This covers `fit`, `fit_transform`, `partial_fit`, and helpers such as `scale`. |
+| PG001 | A supported scikit-learn or `category_encoders` preprocessor, or `pd.get_dummies`, learns from data that flows into a later recognized split. This covers `fit`, `fit_transform`, `partial_fit`, and helpers such as `scale`. |
 | PG002 | A supported scikit-learn preprocessor learns from data derived from the test output of a recognized split. |
-| PG003 | A statistic such as `mean`, `median`, or `std` flows into the input of a recognized split, as in pandas imputation or standardization. |
+| PG003 | A statistic such as `mean`, `median`, or `std` flows into the input of a recognized split, as in pandas imputation or standardization. Binning by quantiles (`pd.qcut`) or by a bin count (`pd.cut(x, 5)`) counts as a statistic. |
 | PG004 | Features learned by a supported scikit-learn preprocessor reach a cross-validation or parameter-search call. |
 | PG005 | Overlap: training and evaluation rows can coincide. Oversampling or sampling with replacement before a split or cross-validation, a model fitted on the test partition or monitored with it (`eval_set`, `validation_data`), or a model trained before the split and then evaluated on the held-out rows. |
 | PG006 | Multi-test: the same held-out rows evaluate several models, or one model repeatedly in a loop, so the test score is used for selection. Reported only when no held-out set in the file is used once for a single model, following Yang et al. |
 
-PG001 to PG003 also cover text vectorizers (`TfidfVectorizer`, `CountVectorizer`, `DictVectorizer`), named pandas aggregations such as `groupby(...).transform("mean")`, and the Kaggle pattern of reading `train.csv` and `test.csv` and concatenating them: a preprocessor fitted on the combined frame is PG002, and a statistic computed on it is PG003 once the training rows are sliced back out and reach a model. Stateless encoding of the combined frame, such as `pd.get_dummies`, is not reported.
+PG001 to PG003 also cover text vectorizers (`TfidfVectorizer`, `CountVectorizer`, `DictVectorizer`), named pandas aggregations such as `groupby(...).transform("mean")`, and the Kaggle pattern of reading `train.csv` and `test.csv` and concatenating them: a preprocessor fitted on the combined frame is PG002, and a statistic computed on it is PG003 once the training rows are sliced back out and reach a model. `train.append(test)` (pandas before 2.0) counts like `pd.concat`.
+
+Categorical encoding follows the same rule as other preprocessing. `pd.get_dummies` is treated like a `OneHotEncoder` fitted on its rows, because the columns it creates depend on the categories those rows contain. Encoding a held-out part on its own is not reported, since no fitted object survives to touch the training rows. Literal mappings such as `.map({"male": 0, "female": 1})` learn nothing and are not reported. `LabelEncoder`, `LabelBinarizer`, `MultiLabelBinarizer` and `get_dummies` are not reported when their output reaches only the target: the last array passed to the split, or a column that is dropped from the features with `drop(columns=...)`, `drop(..., axis=1)` or a column list. Fitted on feature columns, they are reported.
 
 For example, both preprocessing calls below use rows that can end up in the test set:
 
@@ -159,6 +161,18 @@ A function that is never called is still checked once on its own, with unknown p
 
 What is not followed: methods and classes, functions stored in dicts or lists, `functools.partial`, decorated functions, nested functions, `*args` and `**kwargs` at the call site, and modules outside the project. A call back into a function that is already being analyzed is treated as an unknown call. Expansion stops after eight nested calls, after 5,000 analyzed statements for one top-level statement and after 40,000 for the whole scan. Past those limits, analysis continues with what has been learned so far, so some leaks in very large call graphs are missed. Variables bound by a `for` loop are not tied to the iterated data.
 
+## Accuracy on labelled notebooks
+
+Pipeguard was evaluated on 614 public notebooks that Draoui et al. (Information and Software Technology, 2026) labelled for their own detector, LeakCheck. Each notebook has one hand-labelled train and test model pair. The protocol was [committed](benchmarks/external/PROTOCOL.md) before Pipeguard was first run on the data. Results for preprocessing leakage, on the 158 scored pairs of the authors' held-out test split:
+
+| Version | Precision | Recall | F1 |
+| --- | ---: | ---: | ---: |
+| Pipeguard before tuning on this data (`e6055a0`) | 0.83 | 0.59 | 0.69 |
+| Pipeguard after tuning on the other 441 pairs | 0.85 | 0.79 | 0.82 |
+| LeakCheck, as reported by its authors' replication package | 0.87 | 0.96 | 0.92 |
+
+LeakCheck is the stronger detector on these labels, mainly in recall. Its numbers are the predictions shipped in the replication package; it was not rerun here. Pipeguard needs no dependencies and scans a notebook in about 5 ms. Overlap leakage was not improved: most overlap labels in this dataset are a model scored on its own training rows, which Pipeguard does not check. The [full results](benchmarks/external/README.md) cover confidence intervals, all splits, the errors that remain, and how to reproduce them.
+
 ## Reproducible benchmark
 
 The [benchmark](benchmarks/README.md) contains three frozen corpora of labelled positive
@@ -175,8 +189,12 @@ python benchmarks/run.py --corpus benchmarks/cases_v3.json --check
 The CI gate requires exact results for the supported core and helper cases; known
 challenge failures are reported separately, not suppressed from the overall metrics.
 
+The [external evaluation](benchmarks/external/README.md) on the Draoui et al. notebooks
+is not part of CI: that dataset has no license, so it is not copied into this
+repository, and the scorer reads a local clone.
+
 ## Analysis scope
 
-Pipeguard recognizes explicit scikit-learn imports, common preprocessing modules, simple aliases, `train_test_split`, the shuffle splitters used through `next(...split(X))`, and configured index-split helpers. It analyzes notebooks in saved cell order, skips notebooks whose metadata names another kernel language such as R, and skips common IPython line magics and non-Python cell magics. Its checks use data flow through the scanned file and the project functions it calls, within the bounds listed under [Functions and imports](#functions-and-imports), in source order. Dynamic calls, methods, custom splitters it cannot see into, and notebook execution history are outside its model. Transformers whose fit learns only the input shape or random weights (`Binarizer`, `FunctionTransformer`, `Normalizer`, `PolynomialFeatures`, `AdditiveChi2Sampler`, `PolynomialCountSketch`, `SkewedChi2Sampler` and the random projections) are not treated as learning from rows. `Nystroem` keeps sampled rows and `RBFSampler(gamma="scale")` uses the data's variance, so both are still checked. The pandas rule matches method names and can also report statistics from pandas-like objects.
+Pipeguard recognizes explicit scikit-learn imports (including the pre-0.20 `sklearn.cross_validation` and `sklearn.grid_search` modules), common preprocessing modules, `category_encoders`, simple aliases, `train_test_split`, the shuffle splitters used through `next(...split(X))`, and configured index-split helpers. A `lambda` passed to `apply`, `transform` or `agg` is analyzed with its argument standing for the frame, except row-wise (`axis=1`). It analyzes notebooks in saved cell order, skips notebooks whose metadata names another kernel language such as R, and skips common IPython line magics and non-Python cell magics. Its checks use data flow through the scanned file and the project functions it calls, within the bounds listed under [Functions and imports](#functions-and-imports), in source order. Dynamic calls, methods, custom splitters it cannot see into, and notebook execution history are outside its model. Transformers whose fit learns only the input shape or random weights (`Binarizer`, `FunctionTransformer`, `Normalizer`, `PolynomialFeatures`, `AdditiveChi2Sampler`, `PolynomialCountSketch`, `SkewedChi2Sampler` and the random projections) are not treated as learning from rows. `Nystroem` keeps sampled rows and `RBFSampler(gamma="scale")` uses the data's variance, so both are still checked. The pandas rule matches method names and can also report statistics from pandas-like objects.
 
 PG005 and PG006 have further limits. A file is treated as test data when its name contains `test` as a separate word (`test.csv`, `X_test.parquet`), so other naming schemes are missed. Rows are recovered from a concatenated frame only through `frame[:n]`, `frame[n:]` and the same `.iloc` slices; boolean masks are not followed. Models are identified by the variable they are reached through. Metrics are recognized from `sklearn.metrics` and `.score()`; Keras `evaluate()`, hand-written metrics and thresholds chosen inside a `lambda` are missed. A split of training data (for example, an inner fit and assessment split) produces validation data: scoring several models on it is model selection done correctly and is not PG006, while fitting a preprocessor on it is still PG002 and a statistic taken before it is still PG003. In a function that is never called, splits of its own parameters are also treated as validation splits. PG006 follows Yang et al.'s definition and does not know whether the scores were used to choose anything, so a tutorial that compares models on the test set only to illustrate them is still reported. Review findings in context.
