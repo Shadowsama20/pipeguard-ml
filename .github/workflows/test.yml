@@ -37,3 +37,6 @@ jobs:
       - name: Run leakage benchmark regression gate
         working-directory: ${{ runner.temp }}
         run: python -I "$GITHUB_WORKSPACE/benchmarks/run.py" --check
+      - name: Run overlap and multi-test benchmark regression gate
+        working-directory: ${{ runner.temp }}
+        run: python -I "$GITHUB_WORKSPACE/benchmarks/run.py" --corpus "$GITHUB_WORKSPACE/benchmarks/cases_v2.json" --check

@@ -110,3 +110,98 @@ eligible cases, and uncertainty estimates. Related literature:
   Information and Software Technology (2026), https://doi.org/10.1016/j.infsof.2026.108336.
 
 No claim of novelty or superiority over those systems follows from this benchmark.
+
+# Benchmark v2: overlap, multi-test and preprocessing gaps
+
+The v1 corpus above stays frozen and its `--check` gate is unchanged. v2 is a
+separate corpus for the rules added afterwards.
+
+## Research question
+
+Can local data flow detect the overlap (PG005) and multi-test (PG006) leakage
+types from Yang et al. (ASE 2022), and close three preprocessing gaps (text
+vectorizers, named pandas aggregations, concatenated Kaggle train and test
+files), without regressions on v1?
+
+## Protocol
+
+- Baseline: `726332d` (main before this change). Candidate: this change.
+- Corpus: `cases_v2.json`, SHA-256 `f285c0dd9ce0a3752b1137367812e870fda603774ca36cb0d3cfaf4e1c4e5a3b`.
+  The expected findings were written and the file frozen before the candidate
+  was implemented. The same author wrote the corpus and the candidate, so it
+  measures whether the intended semantics were implemented, not real-world accuracy.
+- 45 cases (24 positive, 21 clean): 41 core, 4 challenge. Scoring is identical
+  to v1. `--check` requires exact matches for all 41 core cases.
+
+```sh
+python benchmarks/run.py --corpus benchmarks/cases_v2.json --repeat 7 --check
+```
+
+## Observed local results
+
+CPython 3.13.18 on Linux, seven repeated scans each.
+
+| Measure | Baseline | Candidate |
+| --- | ---: | ---: |
+| Correct findings | 0 | 22 |
+| Unexpected findings | 1 | 2 |
+| Missed findings | 24 | 2 |
+| Precision | 0.00% | 91.67% |
+| Recall | 0.00% | 91.67% |
+| Exact cases | 20/45 | 41/45 |
+| Core exact cases | 18/41 | 41/41 |
+| Challenge exact cases | 2/4 | 0/4 |
+| Clean cases flagged | 1/21 | 2/21 |
+| Median scan of corpus | 5.8 ms | 9.7 ms |
+
+The baseline's one unexpected finding is the suppression case, since it had no
+suppression comments. On v1 the candidate gives the same results as before: all
+44 core and helper cases exact and the same five challenge mismatches.
+
+## Remaining failures (challenge cases)
+
+- `challenge_augmented_concat`: augmented copies concatenated onto the data before
+  the split are missed (PG005).
+- `challenge_dummy_baseline`: a `DummyClassifier` baseline scored next to the real
+  model counts as a second model (PG006 false alarm).
+- `challenge_threshold_lambda`: a threshold chosen on the test set inside
+  `max(..., key=lambda ...)` is missed (PG006).
+- `challenge_mask_split_back`: training rows recovered from a concatenated frame
+  with a boolean mask are not followed, so a train-only fit is reported (PG002
+  false alarm).
+
+## Real-notebook check
+
+The candidate and the baseline scanned four public teaching repositories at fixed
+commits: 214 Python notebooks and 63 Python files. R notebooks are skipped.
+
+| Repository | Commit |
+| --- | --- |
+| ageron/handson-ml3 | `ef1c9f5ab11083584635b9b3a7846f49c58a6084` |
+| amueller/introduction_to_ml_with_python | `ea60cf6cf791553b6cca7cf31802c68cb3798ebb` |
+| jakevdp/PythonDataScienceHandbook | `d66231454ef753818dc9213c9b5942e067266966` |
+| microsoft/ML-For-Beginners | `85988824debace5f01a9fef79f1f5cb9f862f81a` |
+
+The baseline reported 9 findings. The candidate reports the same 9 plus 8 new
+ones, each reviewed by hand:
+
+- 5 true PG004 findings: `CountVectorizer` fitted on all training text before
+  `cross_val_score` or `GridSearchCV`, so each validation fold shaped the vocabulary
+  (Müller and Guido, chapter 7).
+- 1 true PG006 finding: five classifiers compared on the same test set
+  (ML-For-Beginners, classifiers lesson).
+- 2 PG006 findings that match Yang et al.'s definition but are illustrations, not
+  selections: 1,000 trees scored on the test set and averaged, and the members
+  of a voting ensemble each scored on it (handson-ml3, chapters 6 and 7).
+
+This sample was not held out. The first scan also produced three false
+alarms, which were fixed before the numbers above:
+
+- a PG005 alarm on a nested split whose CSV header came from the unsplit data;
+- PG005 and PG006 alarms on a hand-written two-fold cross-validation;
+- a PG006 alarm on `predict` calls that never reached a metric.
+
+The fixes have regression tests, and the frozen corpora did not change. Treat
+6 true findings out of 8 new ones as development-sample precision, not an
+independent estimate. Recall on real notebooks was not measured: nobody labelled
+the leakage in these repositories that Pipeguard misses.

@@ -1,0 +1,596 @@
+[
+  {
+    "id": "smote_before_split",
+    "tier": "core",
+    "category": "PG005",
+    "rationale": "Synthetic minority rows built from all data land in both partitions.",
+    "filename": "smote_before_split.py",
+    "source": "from imblearn.over_sampling import SMOTE\nfrom sklearn.model_selection import train_test_split as split\nX_res, y_res = SMOTE().fit_resample(X, y)\nX_train, X_test, y_train, y_test = split(X_res, y_res)\n",
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 3,
+        "code": "PG005"
+      }
+    ]
+  },
+  {
+    "id": "smote_after_split",
+    "tier": "core",
+    "category": "clean",
+    "rationale": "Oversampling only the training partition.",
+    "filename": "smote_after_split.py",
+    "source": "from imblearn.over_sampling import SMOTE\nfrom sklearn.model_selection import train_test_split as split\nX_train, X_test, y_train, y_test = split(X, y)\nX_train, y_train = SMOTE().fit_resample(X_train, y_train)\nmodel.fit(X_train, y_train)\n",
+    "index_splits": [],
+    "expected": []
+  },
+  {
+    "id": "oversampler_alias_named",
+    "tier": "core",
+    "category": "PG005",
+    "rationale": "Named, aliased random oversampler duplicates rows before the split.",
+    "filename": "oversampler_alias_named.py",
+    "source": "from imblearn.over_sampling import RandomOverSampler as ROS\nfrom sklearn.model_selection import train_test_split as split\nsampler = ROS(random_state=0)\nX, y = sampler.fit_resample(X, y)\nX_train, X_test, y_train, y_test = split(X, y, stratify=y)\n",
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 4,
+        "code": "PG005"
+      }
+    ]
+  },
+  {
+    "id": "smoteenn_before_split",
+    "tier": "core",
+    "category": "PG005",
+    "rationale": "Combined over/under sampler still synthesizes rows before the split.",
+    "filename": "smoteenn_before_split.py",
+    "source": "from imblearn.combine import SMOTEENN\nfrom sklearn.model_selection import train_test_split as split\nX, y = SMOTEENN().fit_resample(X, y)\na, b, c, d = split(X, y)\n",
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 3,
+        "code": "PG005"
+      }
+    ]
+  },
+  {
+    "id": "undersample_before_split",
+    "tier": "core",
+    "category": "clean",
+    "rationale": "Undersampling removes rows; it creates no train/test duplicates.",
+    "filename": "undersample_before_split.py",
+    "source": "from imblearn.under_sampling import RandomUnderSampler\nfrom sklearn.model_selection import train_test_split as split\nX, y = RandomUnderSampler().fit_resample(X, y)\nX_train, X_test, y_train, y_test = split(X, y)\n",
+    "index_splits": [],
+    "expected": []
+  },
+  {
+    "id": "imblearn_pipeline_cv",
+    "tier": "core",
+    "category": "clean",
+    "rationale": "Sampler inside an imblearn pipeline resamples each training fold only.",
+    "filename": "imblearn_pipeline_cv.py",
+    "source": "from imblearn.over_sampling import SMOTE\nfrom imblearn.pipeline import make_pipeline\nfrom sklearn.model_selection import cross_val_score\nscores = cross_val_score(make_pipeline(SMOTE(), model), X, y)\n",
+    "index_splits": [],
+    "expected": []
+  },
+  {
+    "id": "utils_resample_upsample",
+    "tier": "core",
+    "category": "PG005",
+    "rationale": "Bootstrap-upsampled minority rows are duplicated across partitions.",
+    "filename": "utils_resample_upsample.py",
+    "source": "import pandas as pd\nfrom sklearn.utils import resample\nfrom sklearn.model_selection import train_test_split as split\nminority_up = resample(minority, replace=True, n_samples=len(majority))\ndf = pd.concat([majority, minority_up])\nX_train, X_test, y_train, y_test = split(df[features], df[target])\n",
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 4,
+        "code": "PG005"
+      }
+    ]
+  },
+  {
+    "id": "utils_resample_subsample",
+    "tier": "core",
+    "category": "clean",
+    "rationale": "Sampling without replacement creates no duplicates.",
+    "filename": "utils_resample_subsample.py",
+    "source": "from sklearn.utils import resample\nfrom sklearn.model_selection import train_test_split as split\nsmall = resample(df, replace=False, n_samples=1000)\ntrain, test = split(small)\n",
+    "index_splits": [],
+    "expected": []
+  },
+  {
+    "id": "pandas_sample_replace",
+    "tier": "core",
+    "category": "PG005",
+    "rationale": "Sampling with replacement duplicates minority rows before the split.",
+    "filename": "pandas_sample_replace.py",
+    "source": "import pandas as pd\nfrom sklearn.model_selection import train_test_split as split\nupsampled = minority.sample(n=len(majority), replace=True, random_state=0)\nbalanced = pd.concat([majority, upsampled])\ntrain, test = split(balanced)\n",
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 3,
+        "code": "PG005"
+      }
+    ]
+  },
+  {
+    "id": "pandas_sample_frac_over_one",
+    "tier": "core",
+    "category": "PG005",
+    "rationale": "frac above one requires replacement and duplicates rows.",
+    "filename": "pandas_sample_frac_over_one.py",
+    "source": "from sklearn.model_selection import train_test_split as split\ndf = df.sample(frac=2.0, replace=True)\ntrain, test = split(df)\n",
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 2,
+        "code": "PG005"
+      }
+    ]
+  },
+  {
+    "id": "pandas_shuffle",
+    "tier": "core",
+    "category": "clean",
+    "rationale": "Shuffling with frac=1 keeps each row once.",
+    "filename": "pandas_shuffle.py",
+    "source": "from sklearn.model_selection import train_test_split as split\ndf = df.sample(frac=1, random_state=0)\ntrain, test = split(df)\n",
+    "index_splits": [],
+    "expected": []
+  },
+  {
+    "id": "model_fit_on_test",
+    "tier": "core",
+    "category": "PG005",
+    "rationale": "A model trained on the test partition.",
+    "filename": "model_fit_on_test.py",
+    "source": "from sklearn.linear_model import LogisticRegression\nfrom sklearn.model_selection import train_test_split as split\nX_train, X_test, y_train, y_test = split(X, y)\nmodel = LogisticRegression().fit(X_test, y_test)\n",
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 4,
+        "code": "PG005"
+      }
+    ]
+  },
+  {
+    "id": "search_fit_on_test",
+    "tier": "core",
+    "category": "PG005",
+    "rationale": "Hyperparameter search fitted on the test partition.",
+    "filename": "search_fit_on_test.py",
+    "source": "from sklearn.model_selection import GridSearchCV\nfrom sklearn.model_selection import train_test_split as split\nX_train, X_test, y_train, y_test = split(X, y)\nsearch = GridSearchCV(model, grid)\nsearch.fit(X_test, y_test)\n",
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 5,
+        "code": "PG005"
+      }
+    ]
+  },
+  {
+    "id": "early_stopping_on_test",
+    "tier": "core",
+    "category": "PG005",
+    "rationale": "Early stopping chooses the number of rounds on the test partition.",
+    "filename": "early_stopping_on_test.py",
+    "source": "from sklearn.model_selection import train_test_split as split\nX_train, X_test, y_train, y_test = split(X, y)\nmodel.fit(X_train, y_train, eval_set=[(X_test, y_test)])\n",
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 3,
+        "code": "PG005"
+      }
+    ]
+  },
+  {
+    "id": "early_stopping_on_validation",
+    "tier": "core",
+    "category": "clean",
+    "rationale": "Early stopping on an inner validation split.",
+    "filename": "early_stopping_on_validation.py",
+    "source": "from sklearn.model_selection import train_test_split as split\nX_train, X_test, y_train, y_test = split(X, y)\nX_fit, X_val, y_fit, y_val = split(X_train, y_train)\nmodel.fit(X_fit, y_fit, eval_set=[(X_val, y_val)])\nprint(model.score(X_test, y_test))\n",
+    "index_splits": [],
+    "expected": []
+  },
+  {
+    "id": "full_fit_then_test_score",
+    "tier": "core",
+    "category": "PG005",
+    "rationale": "Model trained on all rows, including the test rows it is scored on.",
+    "filename": "full_fit_then_test_score.py",
+    "source": "from sklearn.model_selection import train_test_split as split\nX_train, X_test, y_train, y_test = split(X, y)\nmodel.fit(X, y)\nprint(model.score(X_test, y_test))\n",
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 4,
+        "code": "PG005"
+      }
+    ]
+  },
+  {
+    "id": "refit_after_evaluation",
+    "tier": "core",
+    "category": "clean",
+    "rationale": "Refitting on all data after the single test evaluation, for deployment.",
+    "filename": "refit_after_evaluation.py",
+    "source": "from sklearn.model_selection import train_test_split as split\nX_train, X_test, y_train, y_test = split(X, y)\nmodel.fit(X_train, y_train)\nprint(model.score(X_test, y_test))\nmodel.fit(X, y)\n",
+    "index_splits": [],
+    "expected": []
+  },
+  {
+    "id": "refit_train_plus_validation",
+    "tier": "core",
+    "category": "clean",
+    "rationale": "Final refit on training plus validation rows, then one test evaluation.",
+    "filename": "refit_train_plus_validation.py",
+    "source": "import pandas as pd\nfrom sklearn.model_selection import train_test_split as split\nX_train, X_test, y_train, y_test = split(X, y)\nX_fit, X_val, y_fit, y_val = split(X_train, y_train)\nmodel.fit(pd.concat([X_fit, X_val]), pd.concat([y_fit, y_val]))\nprint(model.score(X_test, y_test))\n",
+    "index_splits": [],
+    "expected": []
+  },
+  {
+    "id": "tfidf_before_split",
+    "tier": "core",
+    "category": "PG001",
+    "rationale": "TF-IDF vocabulary and IDF weights learned from all documents.",
+    "filename": "tfidf_before_split.py",
+    "source": "from sklearn.feature_extraction.text import TfidfVectorizer\nfrom sklearn.model_selection import train_test_split as split\nX = TfidfVectorizer().fit_transform(df[\"text\"])\nX_train, X_test, y_train, y_test = split(X, df[\"label\"])\n",
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 3,
+        "code": "PG001"
+      }
+    ]
+  },
+  {
+    "id": "count_vectorizer_after_split",
+    "tier": "core",
+    "category": "clean",
+    "rationale": "Vectorizer fitted on training documents only.",
+    "filename": "count_vectorizer_after_split.py",
+    "source": "from sklearn.feature_extraction.text import CountVectorizer\nfrom sklearn.model_selection import train_test_split as split\ntrain_text, test_text, y_train, y_test = split(texts, labels)\nvectorizer = CountVectorizer()\nX_train = vectorizer.fit_transform(train_text)\nX_test = vectorizer.transform(test_text)\n",
+    "index_splits": [],
+    "expected": []
+  },
+  {
+    "id": "hashing_vectorizer_before_split",
+    "tier": "core",
+    "category": "clean",
+    "rationale": "Hashing vectorizer learns nothing from documents.",
+    "filename": "hashing_vectorizer_before_split.py",
+    "source": "from sklearn.feature_extraction.text import HashingVectorizer\nfrom sklearn.model_selection import train_test_split as split\nX = HashingVectorizer(n_features=2**18).fit_transform(texts)\nX_train, X_test = split(X)\n",
+    "index_splits": [],
+    "expected": []
+  },
+  {
+    "id": "target_encoding_transform_string",
+    "tier": "core",
+    "category": "PG003",
+    "rationale": "Group target means include test rows.",
+    "filename": "target_encoding_transform_string.py",
+    "source": "from sklearn.model_selection import train_test_split as split\ndf[\"city_te\"] = df.groupby(\"city\")[\"price\"].transform(\"mean\")\nX_train, X_test, y_train, y_test = split(df[cols], df[\"price\"])\n",
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 2,
+        "code": "PG003"
+      }
+    ]
+  },
+  {
+    "id": "frequency_encoding_before_split",
+    "tier": "core",
+    "category": "PG003",
+    "rationale": "Category counts include test rows.",
+    "filename": "frequency_encoding_before_split.py",
+    "source": "from sklearn.model_selection import train_test_split as split\ndf[\"city_freq\"] = df.groupby(\"city\")[\"city\"].transform(\"count\")\ntrain, test = split(df)\n",
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 2,
+        "code": "PG003"
+      }
+    ]
+  },
+  {
+    "id": "target_encoding_after_split",
+    "tier": "core",
+    "category": "clean",
+    "rationale": "Group means computed on the training partition.",
+    "filename": "target_encoding_after_split.py",
+    "source": "from sklearn.model_selection import train_test_split as split\ntrain, test = split(df)\nmeans = train.groupby(\"city\")[\"price\"].agg(\"mean\")\n",
+    "index_splits": [],
+    "expected": []
+  },
+  {
+    "id": "kaggle_concat_scaler",
+    "tier": "core",
+    "category": "PG002",
+    "rationale": "Scaler fitted on concatenated train and test files.",
+    "filename": "kaggle_concat_scaler.py",
+    "source": "import pandas as pd\nfrom sklearn.preprocessing import StandardScaler\ntrain = pd.read_csv(\"train.csv\")\ntest = pd.read_csv(\"test.csv\")\nfull = pd.concat([train, test])\nfull[num_cols] = StandardScaler().fit_transform(full[num_cols])\n",
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 6,
+        "code": "PG002"
+      }
+    ]
+  },
+  {
+    "id": "kaggle_concat_fillna_median",
+    "tier": "core",
+    "category": "PG003",
+    "rationale": "Imputation median computed over train and test files, then used for training.",
+    "filename": "kaggle_concat_fillna_median.py",
+    "source": "import pandas as pd\ntrain = pd.read_csv(\"../input/titanic/train.csv\")\ntest = pd.read_csv(\"../input/titanic/test.csv\")\ny = train[\"Survived\"]\nfull = pd.concat([train, test], ignore_index=True)\nfull[\"Age\"] = full[\"Age\"].fillna(full[\"Age\"].median())\nX = full.iloc[:len(train)]\nmodel.fit(X[features], y)\n",
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 6,
+        "code": "PG003"
+      }
+    ]
+  },
+  {
+    "id": "kaggle_concat_clean_then_train_scaler",
+    "tier": "core",
+    "category": "clean",
+    "rationale": "Joint stateless cleaning, then a scaler fitted on the training slice only.",
+    "filename": "kaggle_concat_clean_then_train_scaler.py",
+    "source": "import pandas as pd\nfrom sklearn.preprocessing import StandardScaler\ntrain = pd.read_csv(\"train.csv\")\ntest = pd.read_csv(\"test.csv\")\nn_train = len(train)\nfull = pd.concat([train, test])\nfull = full.drop(columns=[\"Id\"])\nfull[\"Name\"] = full[\"Name\"].str.lower()\ntrain_part = full.iloc[:n_train]\ntest_part = full.iloc[n_train:]\nscaler = StandardScaler().fit(train_part[num_cols])\ntest_scaled = scaler.transform(test_part[num_cols])\n",
+    "index_splits": [],
+    "expected": []
+  },
+  {
+    "id": "kaggle_separate_correct",
+    "tier": "core",
+    "category": "clean",
+    "rationale": "Scaler fitted on the training file, applied to the test file.",
+    "filename": "kaggle_separate_correct.py",
+    "source": "import pandas as pd\nfrom sklearn.preprocessing import StandardScaler\ntrain = pd.read_csv(\"train.csv\")\ntest = pd.read_csv(\"test.csv\")\nscaler = StandardScaler().fit(train[num_cols])\ntest_scaled = scaler.transform(test[num_cols])\n",
+    "index_splits": [],
+    "expected": []
+  },
+  {
+    "id": "kaggle_concat_joined_path",
+    "tier": "core",
+    "category": "PG002",
+    "rationale": "Test file path built with os.path.join.",
+    "filename": "kaggle_concat_joined_path.py",
+    "source": "import os\nimport pandas as pd\nfrom sklearn.decomposition import PCA\ntrain = pd.read_csv(os.path.join(DATA_DIR, \"train.csv\"))\ntest = pd.read_csv(os.path.join(DATA_DIR, \"test.csv\"))\ncomponents = PCA(10).fit_transform(pd.concat([train, test])[cols])\n",
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 6,
+        "code": "PG002"
+      }
+    ]
+  },
+  {
+    "id": "latest_file_is_not_test",
+    "tier": "core",
+    "category": "clean",
+    "rationale": "'latest' contains 'test' but is not a test file.",
+    "filename": "latest_file_is_not_test.py",
+    "source": "import pandas as pd\nfrom sklearn.preprocessing import StandardScaler\nold = pd.read_csv(\"history.csv\")\nnew = pd.read_csv(\"latest.csv\")\nboth = pd.concat([old, new])\nscaled = StandardScaler().fit_transform(both[cols])\n",
+    "index_splits": [],
+    "expected": []
+  },
+  {
+    "id": "selection_loop_on_test",
+    "tier": "core",
+    "category": "PG006",
+    "rationale": "Depth chosen by test accuracy.",
+    "filename": "selection_loop_on_test.py",
+    "source": "from sklearn.model_selection import train_test_split as split\nfrom sklearn.tree import DecisionTreeClassifier\nX_train, X_test, y_train, y_test = split(X, y)\nbest, best_score = None, 0\nfor depth in [2, 4, 8, 16]:\n    model = DecisionTreeClassifier(max_depth=depth).fit(X_train, y_train)\n    score = model.score(X_test, y_test)\n    if score > best_score:\n        best, best_score = model, score\n",
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 7,
+        "code": "PG006"
+      }
+    ]
+  },
+  {
+    "id": "compare_two_models_on_test",
+    "tier": "core",
+    "category": "PG006",
+    "rationale": "Two candidate models compared on the same test set.",
+    "filename": "compare_two_models_on_test.py",
+    "source": "from sklearn.ensemble import RandomForestClassifier\nfrom sklearn.linear_model import LogisticRegression\nfrom sklearn.model_selection import train_test_split as split\nX_train, X_test, y_train, y_test = split(X, y)\nlr = LogisticRegression().fit(X_train, y_train)\nrf = RandomForestClassifier().fit(X_train, y_train)\nprint(\"lr\", lr.score(X_test, y_test))\nprint(\"rf\", rf.score(X_test, y_test))\n",
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 8,
+        "code": "PG006"
+      }
+    ]
+  },
+  {
+    "id": "one_model_many_metrics",
+    "tier": "core",
+    "category": "clean",
+    "rationale": "One final model reported with several metrics.",
+    "filename": "one_model_many_metrics.py",
+    "source": "from sklearn.metrics import accuracy_score, confusion_matrix, f1_score, roc_auc_score\nfrom sklearn.model_selection import train_test_split as split\nX_train, X_test, y_train, y_test = split(X, y)\nmodel.fit(X_train, y_train)\ny_pred = model.predict(X_test)\nproba = model.predict_proba(X_test)[:, 1]\nprint(accuracy_score(y_test, y_pred), f1_score(y_test, y_pred))\nprint(roc_auc_score(y_test, proba), confusion_matrix(y_test, y_pred))\n",
+    "index_splits": [],
+    "expected": []
+  },
+  {
+    "id": "threshold_tuning_on_test",
+    "tier": "core",
+    "category": "PG006",
+    "rationale": "Decision threshold chosen on the test set.",
+    "filename": "threshold_tuning_on_test.py",
+    "source": "from sklearn.metrics import f1_score\nfrom sklearn.model_selection import train_test_split as split\nX_train, X_test, y_train, y_test = split(X, y)\nmodel.fit(X_train, y_train)\nproba = model.predict_proba(X_test)[:, 1]\nfor t in [0.3, 0.4, 0.5, 0.6]:\n    print(t, f1_score(y_test, proba > t))\n",
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 7,
+        "code": "PG006"
+      }
+    ]
+  },
+  {
+    "id": "selection_on_validation_then_test_once",
+    "tier": "core",
+    "category": "clean",
+    "rationale": "Model chosen on validation data; test used once.",
+    "filename": "selection_on_validation_then_test_once.py",
+    "source": "from sklearn.model_selection import train_test_split as split\nX_train, X_test, y_train, y_test = split(X, y)\nX_fit, X_val, y_fit, y_val = split(X_train, y_train)\nscores = {}\nfor depth in [2, 4, 8]:\n    candidate = Tree(max_depth=depth).fit(X_fit, y_fit)\n    scores[depth] = candidate.score(X_val, y_val)\nbest = Tree(max_depth=max(scores, key=scores.get)).fit(X_train, y_train)\nprint(best.score(X_test, y_test))\n",
+    "index_splits": [],
+    "expected": []
+  },
+  {
+    "id": "comprehension_compare_on_test",
+    "tier": "core",
+    "category": "PG006",
+    "rationale": "Models compared on test data inside a comprehension.",
+    "filename": "comprehension_compare_on_test.py",
+    "source": "from sklearn.model_selection import train_test_split as split\nX_train, X_test, y_train, y_test = split(X, y)\nscores = [m.fit(X_train, y_train).score(X_test, y_test) for m in candidates]\n",
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 3,
+        "code": "PG006"
+      }
+    ]
+  },
+  {
+    "id": "validation_function_on_parameters",
+    "tier": "core",
+    "category": "clean",
+    "rationale": "A selection helper splits the training data it receives; the test set is used once.",
+    "filename": "validation_function_on_parameters.py",
+    "source": "from sklearn.model_selection import train_test_split as split\ndef choose(X, y):\n    X_fit, X_val, y_fit, y_val = split(X, y)\n    results = {}\n    for c in [0.1, 1, 10]:\n        results[c] = Model(C=c).fit(X_fit, y_fit).score(X_val, y_val)\n    return max(results, key=results.get)\nX_train, X_test, y_train, y_test = split(X, y)\nfinal = Model(C=choose(X_train, y_train)).fit(X_train, y_train)\nprint(final.score(X_test, y_test))\n",
+    "index_splits": [],
+    "expected": []
+  },
+  {
+    "id": "notebook_compare_across_cells",
+    "tier": "core",
+    "category": "PG006",
+    "rationale": "Models compared on one test set in different cells.",
+    "filename": "notebook_compare_across_cells.ipynb",
+    "source": "{\n  \"cells\": [\n    {\n      \"cell_type\": \"code\",\n      \"source\": \"from sklearn.model_selection import train_test_split as split\\nX_train, X_test, y_train, y_test = split(X, y)\"\n    },\n    {\n      \"cell_type\": \"code\",\n      \"source\": \"lr.fit(X_train, y_train)\\nprint(lr.score(X_test, y_test))\"\n    },\n    {\n      \"cell_type\": \"code\",\n      \"source\": \"rf.fit(X_train, y_train)\\nprint(rf.score(X_test, y_test))\"\n    }\n  ]\n}\n",
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 3,
+        "line": 2,
+        "code": "PG006"
+      }
+    ]
+  },
+  {
+    "id": "suppressed_comparison",
+    "tier": "core",
+    "category": "clean",
+    "rationale": "Intentional comparison suppressed inline.",
+    "filename": "suppressed_comparison.py",
+    "source": "from sklearn.model_selection import train_test_split as split\nX_train, X_test, y_train, y_test = split(X, y)\nlr.fit(X_train, y_train)\nrf.fit(X_train, y_train)\nprint(lr.score(X_test, y_test))\nprint(rf.score(X_test, y_test))  # pipeguard: ignore[PG006]\n",
+    "index_splits": [],
+    "expected": []
+  },
+  {
+    "id": "suppression_other_code",
+    "tier": "core",
+    "category": "PG006",
+    "rationale": "Suppressing a different rule leaves the finding.",
+    "filename": "suppression_other_code.py",
+    "source": "from sklearn.model_selection import train_test_split as split\nX_train, X_test, y_train, y_test = split(X, y)\nlr.fit(X_train, y_train)\nrf.fit(X_train, y_train)\nprint(lr.score(X_test, y_test))\nprint(rf.score(X_test, y_test))  # pipeguard: ignore[PG001]\n",
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 6,
+        "code": "PG006"
+      }
+    ]
+  },
+  {
+    "id": "suppressed_preprocessing",
+    "tier": "core",
+    "category": "clean",
+    "rationale": "Bare ignore suppresses every rule on the line.",
+    "filename": "suppressed_preprocessing.py",
+    "source": "from sklearn.preprocessing import StandardScaler\nfrom sklearn.model_selection import train_test_split as split\nX = StandardScaler().fit_transform(X)  # pipeguard: ignore\ntrain, test = split(X)\n",
+    "index_splits": [],
+    "expected": []
+  },
+  {
+    "id": "challenge_augmented_concat",
+    "tier": "challenge",
+    "category": "PG005",
+    "rationale": "Augmented copies of unknown origin concatenated before the split.",
+    "filename": "challenge_augmented_concat.py",
+    "source": "import pandas as pd\nfrom sklearn.model_selection import train_test_split as split\ndf = pd.concat([df, df_augmented])\ntrain, test = split(df)\n",
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 3,
+        "code": "PG005"
+      }
+    ]
+  },
+  {
+    "id": "challenge_dummy_baseline",
+    "tier": "challenge",
+    "category": "clean",
+    "rationale": "A dummy baseline reported beside one model is not model selection.",
+    "filename": "challenge_dummy_baseline.py",
+    "source": "from sklearn.dummy import DummyClassifier\nfrom sklearn.model_selection import train_test_split as split\nX_train, X_test, y_train, y_test = split(X, y)\nbaseline = DummyClassifier().fit(X_train, y_train)\nmodel.fit(X_train, y_train)\nprint(baseline.score(X_test, y_test), model.score(X_test, y_test))\n",
+    "index_splits": [],
+    "expected": []
+  },
+  {
+    "id": "challenge_threshold_lambda",
+    "tier": "challenge",
+    "category": "PG006",
+    "rationale": "Threshold chosen on test data inside a lambda.",
+    "filename": "challenge_threshold_lambda.py",
+    "source": "from sklearn.metrics import f1_score\nfrom sklearn.model_selection import train_test_split as split\nX_train, X_test, y_train, y_test = split(X, y)\nproba = model.fit(X_train, y_train).predict_proba(X_test)[:, 1]\nbest = max(thresholds, key=lambda t: f1_score(y_test, proba > t))\n",
+    "index_splits": [],
+    "expected": [
+      {
+        "cell": 0,
+        "line": 5,
+        "code": "PG006"
+      }
+    ]
+  },
+  {
+    "id": "challenge_mask_split_back",
+    "tier": "challenge",
+    "category": "clean",
+    "rationale": "Train rows recovered with a boolean mask after joint cleaning.",
+    "filename": "challenge_mask_split_back.py",
+    "source": "import pandas as pd\nfrom sklearn.preprocessing import StandardScaler\ntrain = pd.read_csv(\"train.csv\")\ntest = pd.read_csv(\"test.csv\")\ntrain[\"is_train\"] = 1\ntest[\"is_train\"] = 0\nfull = pd.concat([train, test])\ntrain_part = full[full[\"is_train\"] == 1]\nscaler = StandardScaler().fit(train_part[num_cols])\n",
+    "index_splits": [],
+    "expected": []
+  }
+]
