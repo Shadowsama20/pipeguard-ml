@@ -3,7 +3,11 @@
 import ast
 from dataclasses import dataclass, field, replace
 from itertools import count
+import io
+from pathlib import Path
 import re
+import tokenize
+import warnings
 
 
 PREPROCESSOR_MODULES = {
@@ -52,12 +56,26 @@ ROW_CHANGING = {
 }
 HELD_OUT = {"test", "validation", "with_test"}
 SPLIT_PARTITIONS = {"train", "test", "validation"}
+# Single holdout splitters: next(GroupShuffleSplit(...).split(X)) yields one split.
+HOLDOUT_SPLITTERS = {
+    f"sklearn.model_selection.{name}"
+    for name in ("ShuffleSplit", "StratifiedShuffleSplit", "GroupShuffleSplit")
+}
 MAX_HELPER_DEPTH = 8
-# Restrict expansion to straightforward expressions, not arbitrary function bodies.
-HELPER_EXPRESSIONS = (
-    ast.Call, ast.Attribute, ast.Name, ast.Load, ast.Constant, ast.keyword,
-    ast.Subscript, ast.Slice, ast.Tuple, ast.List,
-)
+# Statements analyzed inside called functions, per top-level statement or uncalled
+# function and per scan, so call chains with large fan-out stay fast.
+INLINE_BUDGET = 5_000
+TOTAL_INLINE_BUDGET = 40_000
+MAX_MODULES = 200
+# Top-level packages handled by the rules themselves, never searched for in the project.
+EXTERNAL_PACKAGES = {
+    "catboost", "imblearn", "keras", "lightgbm", "numpy", "pandas", "scipy", "sklearn",
+    "tensorflow", "torch", "xgboost",
+}
+PROJECT_MARKERS = ("pyproject.toml", "setup.py", "setup.cfg", ".git")
+MAX_PARENT_SEARCH = 5
+SUPPRESSION = re.compile(r"#\s*pipeguard:\s*ignore(?:\[([A-Za-z0-9,\s]*)\])?")
+RULE_CODE = re.compile(r"PG\d{3}")
 
 
 @dataclass(frozen=True, order=True)
@@ -67,6 +85,10 @@ class Diagnostic:
     column: int
     code: str
     message: str
+    # Another project file the finding is in; empty for the scanned file.
+    path: str = ""
+    # The call in the scanned file that reached it, such as "line 12".
+    via: str = field(default="", compare=False)
 
 
 @dataclass(frozen=True)
@@ -82,6 +104,8 @@ class Value:
     test_statistics: frozenset[Diagnostic] = frozenset()
     # Row-wise pieces of a pandas concatenation, for recovering them by position.
     pieces: tuple["Value", ...] = ()
+    # A literal value, as (value,), when known; used for flags such as fit=True.
+    constant: tuple = ()
 
 
 @dataclass
@@ -97,16 +121,152 @@ class Group:
     test_fits: list = field(default_factory=list)
     trained: bool = False
     train_evaluated: bool = False
+    # The function whose body was analyzed with placeholder arguments, if any.
+    origin: object = None
+    # Held-out rows carved from training data: repeated use there is model selection.
+    validation: bool = False
 
     @property
     def swapped(self):
         return bool(self.test_fits) and self.trained and self.train_evaluated
 
 
-class Analyzer(ast.NodeVisitor):
+def suppressions(source):
+    """Map line numbers to suppressed codes; None suppresses every rule."""
+    found = {}
+    try:
+        for token in tokenize.generate_tokens(io.StringIO(source).readline):
+            if token.type == tokenize.COMMENT:
+                match = SUPPRESSION.search(token.string)
+                if match:
+                    codes = None if match[1] is None else set(RULE_CODE.findall(match[1].upper()))
+                    found[token.start[0]] = codes
+    except (tokenize.TokenError, SyntaxError):
+        pass
+    return found
+
+
+def parse(source, filename):
+    with warnings.catch_warnings():
+        # Invalid escapes in the scanned code are not ours to report
+        # (a DeprecationWarning before Python 3.12).
+        warnings.simplefilter("ignore", SyntaxWarning)
+        warnings.simplefilter("ignore", DeprecationWarning)
+        return ast.parse(source, filename=filename)
+
+
+@dataclass
+class Function:
+    """A module-level function whose body can be analyzed at its call sites."""
+    node: ast.FunctionDef
+    analyzer: "Analyzer"
+    cell: int
+
+
+@dataclass
+class Frame:
+    """A call being analyzed: where it was made and what its body returned."""
+    function: Function
+    call_site: Diagnostic
+    loop_depth: int
+    parameters: dict
+    returns: list = field(default_factory=list)
+    terminated: bool = False
+
+
+class Project:
+    """State shared by the scanned file and the project modules it imports."""
+
     def __init__(self, index_splits=()):
-        self.cell = 0
+        self.keys = count()
         self.index_splits = frozenset(index_splits)
+        self.modules: dict[Path, "Analyzer | None"] = {}
+        self.suppressions: dict[str, dict] = {}
+        self.functions: dict[int, Function] = {}
+        # Values naming a module file, and names imported relative to a package.
+        self.module_values: dict[int, Path] = {}
+        self.aliases: dict[int, tuple[Path, str]] = {}
+        self.budget = INLINE_BUDGET
+        self.total = TOTAL_INLINE_BUDGET
+        self.resolved: dict[tuple[Path, str], "Path | None"] = {}
+
+    def spend(self):
+        """Use one statement of the budget; False once it is exhausted."""
+        if self.budget <= 0 or self.total <= 0:
+            return False
+        self.budget -= 1
+        self.total -= 1
+        return True
+
+    @property
+    def exhausted(self):
+        return self.budget <= 0 or self.total <= 0
+
+    @staticmethod
+    def module_file(base, parts):
+        candidate = base.joinpath(*parts)
+        for path in (candidate.with_name(candidate.name + ".py"), candidate / "__init__.py"):
+            if path.is_file():
+                return path
+        return None
+
+    def resolve(self, origin, dotted):
+        """Find an absolute module in the importing file's directory or its parents."""
+        if not dotted or dotted.split(".")[0] in EXTERNAL_PACKAGES:
+            return None
+        key = (origin.parent, dotted)
+        if key not in self.resolved:
+            found, base = None, origin.parent
+            for _ in range(MAX_PARENT_SEARCH):
+                found = self.module_file(base, dotted.split("."))
+                if found or any((base / marker).exists() for marker in PROJECT_MARKERS):
+                    break
+                if base.parent == base:
+                    break
+                base = base.parent
+            self.resolved[key] = found
+        return self.resolved[key]
+
+    def resolve_relative(self, origin, level, dotted):
+        base = origin.parent
+        for _ in range(level - 1):
+            base = base.parent
+        if not dotted:
+            init = base / "__init__.py"
+            return init if init.is_file() else None
+        return self.module_file(base, dotted.split("."))
+
+    def load(self, path):
+        """Analyze an imported project module once; None if it cannot be used."""
+        path = path.resolve()
+        if path in self.modules:
+            return self.modules[path]  # None while loading: a circular import
+        if len(self.modules) >= MAX_MODULES:
+            return None
+        self.modules[path] = None
+        try:
+            source = path.read_text(encoding="utf-8")
+            tree = parse(source, str(path))
+        except (OSError, UnicodeDecodeError, SyntaxError, ValueError, RecursionError, MemoryError):
+            return None
+        module = Analyzer(project=self, path=path)
+        try:
+            module.visit(tree)
+        except RecursionError:
+            return None
+        self.suppressions[str(path)] = suppressions(source)
+        self.modules[path] = module
+        return module
+
+
+class Analyzer(ast.NodeVisitor):
+    def __init__(self, index_splits=(), *, project=None, path=None):
+        self.project = project or Project(index_splits)
+        # Imported modules report findings at their own path; the scanned file uses "".
+        self.path = Path(path).resolve() if path else None
+        self.file = "" if project is None else str(self.path)
+        self.cell = 0
+        self.index_splits = self.project.index_splits
         self.bindings: dict[str, Value] = {}
         self.diagnostics: set[Diagnostic] = set()
         self.fits: dict[int, set[Diagnostic]] = {}
@@ -119,22 +279,29 @@ class Analyzer(ast.NodeVisitor):
         self.held_out: dict[int, int] = {}
         self.parameters: frozenset[int] = frozenset()
         self.loop_depth = 0
-        self.next_key = count()
+        self.next_key = self.project.keys
         self.module_bindings = self.bindings
         self.module_statement = None
-        self.helpers: dict[int, tuple[ast.FunctionDef, ast.expr, int]] = {}
-        self.active_helpers: set[int] = set()
+        self.frames: list[Frame] = []
+        # Placeholder-argument analysis of these functions is replaced by real calls.
+        self.defining = None
+        self.called: set[ast.FunctionDef] = set()
+        # Module-level functions analyzed with placeholder arguments only if never called.
+        self.deferred: list[Function] = []
+        self.mutated: dict[int, Value] = {}
+        self.pending_splits: dict[int, Value] = {}
 
     def visit_Module(self, node):
         # Only directly declared module-level functions are eligible; nested
         # functions, methods, and conditional definitions may have other scopes.
         for statement in node.body:
             self.module_statement = statement
+            self.project.budget = INLINE_BUDGET
             self.visit(statement)
         self.module_statement = None
 
     def value(self, parts=(), *, partitions=(), qualified="", preprocessor=False,
-              statistics=(), items=(), test_statistics=(), pieces=()):
+              statistics=(), items=(), test_statistics=(), pieces=(), constant=()):
         parts = tuple(parts)
         key = next(self.next_key)
         return Value(
@@ -147,10 +314,20 @@ class Analyzer(ast.NodeVisitor):
             tuple(items),
             frozenset(test_statistics).union(*(part.test_statistics for part in parts)),
             tuple(pieces),
+            constant,
         )
 
     def location(self, node, code, message):
-        return Diagnostic(self.cell, node.lineno, node.col_offset + 1, code, message)
+        file = self.context_file()
+        via = ""
+        if file and self.frames:
+            site = self.frames[0].call_site
+            via = f"cell {site.cell}, line {site.line}" if site.cell else f"line {site.line}"
+        return Diagnostic(self.cell, node.lineno, node.col_offset + 1, code, message, file, via)
+
+    def context_file(self):
+        """The file whose code is being analyzed: the scanned file or an imported module."""
+        return self.frames[-1].function.analyzer.file if self.frames else self.file
 
     def name(self, name):
         if name not in self.bindings:
@@ -170,6 +347,26 @@ class Analyzer(ast.NodeVisitor):
                 self.bindings[alias.asname or alias.name] = self.value(
                     qualified=f"{node.module}.{alias.name}"
                 )
+        elif node.level > 0 and self.origin_path() is not None:
+            # Relative imports name files, not importable dotted paths.
+            origin = self.origin_path()
+            module = self.project.resolve_relative(origin, node.level, node.module or "")
+            for alias in node.names:
+                value = self.value()
+                self.bindings[alias.asname or alias.name] = value
+                if alias.name == "*":
+                    continue
+                submodule = self.project.resolve_relative(
+                    origin, node.level, ".".join(filter(None, (node.module, alias.name)))
+                )
+                if submodule is not None:
+                    self.project.module_values[value.key] = submodule
+                elif module is not None:
+                    self.project.aliases[value.key] = (module, alias.name)
+
+    def origin_path(self):
+        analyzer = self.frames[-1].function.analyzer if self.frames else self
+        return analyzer.path
 
     def visit_Assign(self, node):
         result = self.expression(node.value)
@@ -188,8 +385,78 @@ class Analyzer(ast.NodeVisitor):
         self.expression(node.value)
 
     def visit_Return(self, node):
-        if node.value is not None:
-            self.expression(node.value)
+        result = self.expression(node.value) if node.value is not None else self.value()
+        if self.frames:
+            self.frames[-1].returns.append(result)
+            self.frames[-1].terminated = True
+
+    def visit_Raise(self, node):
+        self.generic_visit(node)
+        if self.frames:
+            self.frames[-1].terminated = True
+
+    def visit_block(self, statements):
+        for statement in statements:
+            if self.frames:
+                if self.frames[-1].terminated or not self.project.spend():
+                    return
+            self.visit(statement)
+
+    def visit_If(self, node):
+        self.expression(node.test)
+        branch = self.truth(node.test)
+        if branch is not None:
+            self.visit_block(node.body if branch else node.orelse)
+            return
+        if not self.frames:
+            self.visit_block(node.body)
+            self.visit_block(node.orelse)
+            return
+        frame = self.frames[-1]
+        self.visit_block(node.body)
+        body_ends, frame.terminated = frame.terminated, False
+        self.visit_block(node.orelse)
+        frame.terminated = body_ends and frame.terminated
+
+    def truth(self, node):
+        """True or False for a literal or a literal-valued parameter, otherwise None."""
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            inner = self.truth(node.operand)
+            return None if inner is None else not inner
+        if isinstance(node, ast.Constant):
+            return bool(node.value)
+        # Only unchanged parameters of the call being analyzed: other names may
+        # have been rebound on a path this analysis did not follow.
+        if isinstance(node, ast.Name) and self.frames:
+            value = self.frames[-1].parameters.get(node.id)
+            if value is not None and self.bindings.get(node.id) is value and value.constant:
+                return bool(value.constant[0])
+        return None
+
+    def visit_With(self, node):
+        for item in node.items:
+            value = self.expression(item.context_expr)
+            if item.optional_vars is not None:
+                self.bind(item.optional_vars, value)
+        self.visit_block(node.body)
+
+    visit_AsyncWith = visit_With
+
+    def visit_Try(self, node):
+        self.visit_block(node.body)
+        frame = self.frames[-1] if self.frames else None
+        if frame is not None:
+            frame.terminated = False  # an exception may skip the return
+        for handler in node.handlers:
+            self.visit_block(handler.body)
+            if frame is not None:
+                frame.terminated = False
+        self.visit_block(node.orelse)
+        if frame is not None:
+            frame.terminated = False
+        self.visit_block(node.finalbody)
+
+    visit_TryStar = visit_Try
 
     def visit_Call(self, node):
         self.expression(node)
@@ -197,15 +464,39 @@ class Analyzer(ast.NodeVisitor):
     def visit_For(self, node):
         self.loop_depth += 1
         try:
-            self.generic_visit(node)
+            # Loop variables are not bound to the iterable: an element of a
+            # sequence of splits would otherwise mix every partition.
+            self.expression(node.test if isinstance(node, ast.While) else node.iter)
+            self.visit_block(node.body)
+            self.visit_block(node.orelse)
         finally:
             self.loop_depth -= 1
+            if self.frames:
+                self.frames[-1].terminated = False  # the loop may not run
 
     visit_AsyncFor = visit_While = visit_For
 
     def visit_FunctionDef(self, node):
+        # Plain module-level functions are analyzed where they are called. Decorators
+        # may replace the function, and nested functions or methods close over other
+        # scopes, so those bodies are analyzed here with placeholder arguments.
+        if (isinstance(node, ast.FunctionDef) and node is self.module_statement
+                and not node.decorator_list and not self.frames):
+            binding = self.value()
+            self.bindings[node.name] = binding
+            function = Function(node, self, self.cell)
+            self.project.functions[binding.key] = function
+            if not self.file:  # imported modules only provide functions
+                self.deferred.append(function)
+            return
+        self.analyze_body(node)
+        self.bindings[node.name] = self.value()
+
+    def analyze_body(self, node):
+        """Analyze a function body with placeholder values for its parameters."""
         outer_bindings, outer_fits = self.bindings, self.fits
         outer_fitted_inputs, outer_parameters = self.fitted_inputs, self.parameters
+        outer_defining = self.defining
         self.bindings, self.fits = self.bindings.copy(), self.fits.copy()
         self.fitted_inputs = self.fitted_inputs.copy()
         arguments = node.args
@@ -217,69 +508,133 @@ class Analyzer(ast.NodeVisitor):
             keys.add(self.bindings[argument.arg].key)
         # A split of data passed in by a caller is usually a validation split.
         self.parameters = outer_parameters | keys
-        for statement in node.body:
-            self.visit(statement)
-        self.bindings, self.fits = outer_bindings, outer_fits
-        self.fitted_inputs, self.parameters = outer_fitted_inputs, outer_parameters
-        binding = self.value()
-        self.bindings[node.name] = binding
-        if isinstance(node, ast.FunctionDef) and node is self.module_statement:
-            expression = self.helper_expression(node)
-            if expression is not None:
-                self.helpers[binding.key] = (node, expression, self.cell)
+        self.defining = outer_defining or node
+        try:
+            for statement in node.body:
+                self.visit(statement)
+        finally:
+            self.bindings, self.fits = outer_bindings, outer_fits
+            self.fitted_inputs, self.parameters = outer_fitted_inputs, outer_parameters
+            self.defining = outer_defining
 
-    @staticmethod
-    def helper_expression(node):
-        args = node.args
-        if (node.decorator_list or args.defaults or any(x is not None for x in args.kw_defaults)
-                or args.vararg or args.kwarg):
+    def function_for(self, callee, depth=0):
+        """The project function a called value refers to, following imports."""
+        if callee.key in self.project.functions:
+            return self.project.functions[callee.key]
+        if depth > MAX_HELPER_DEPTH:
             return None
-        body = node.body
-        if (body and isinstance(body[0], ast.Expr)
-                and isinstance(body[0].value, ast.Constant)
-                and isinstance(body[0].value.value, str)):
-            body = body[1:]
-        if len(body) != 1 or not isinstance(body[0], ast.Return):
+        module, name = None, None
+        if callee.key in self.project.aliases:
+            path, name = self.project.aliases[callee.key]
+            module = self.project.load(path)
+        elif callee.qualified and "." in callee.qualified and self.origin_path() is not None:
+            dotted, _, name = callee.qualified.rpartition(".")
+            path = self.project.resolve(self.origin_path(), dotted)
+            module = self.project.load(path) if path is not None else None
+        if module is None or name not in module.module_bindings:
             return None
-        expression = body[0].value
-        if expression is None or not all(isinstance(n, HELPER_EXPRESSIONS)
-                                         for n in ast.walk(expression)):
-            return None
-        # Avoid expansions containing unpacked keywords or explicit in-place mutation.
-        if any(isinstance(n, ast.keyword) and (n.arg is None or n.arg == "inplace")
-               for n in ast.walk(expression)):
-            return None
-        return expression
+        return module.function_for(module.module_bindings[name], depth + 1)
 
-    def call_helper(self, callee, call, args, keywords):
-        """Evaluate a simple return expression with call-site argument lineage."""
-        if (callee.key not in self.helpers or callee.key in self.active_helpers
-                or len(self.active_helpers) >= MAX_HELPER_DEPTH):
+    def call_function(self, callee, node, args, keywords):
+        """Analyze a project function's body with the caller's arguments.
+
+        Returns None when the call cannot be followed, so the caller treats it as
+        an opaque call.
+        """
+        function = self.function_for(callee)
+        if function is None or self.project.exhausted:
             return None
-        if any(isinstance(arg, ast.Starred) for arg in call.args) or None in keywords:
+        if (len(self.frames) >= MAX_HELPER_DEPTH
+                or any(frame.function.node is function.node for frame in self.frames)):
             return None
-        definition, expression, cell = self.helpers[callee.key]
-        params = definition.args
-        positional = [*params.posonlyargs, *params.args]
-        if len(args) > len(positional):
+        if any(isinstance(arg, ast.Starred) for arg in node.args) or None in keywords:
+            return None
+        definition = function.node.args
+        positional = [*definition.posonlyargs, *definition.args]
+        if len(args) > len(positional) and definition.vararg is None:
             return None
         bound = {param.arg: value for param, value in zip(positional, args)}
-        named = {param.arg for param in (*params.args, *params.kwonlyargs)}
+        extra = args[len(positional):]
+        named = {param.arg for param in (*definition.args, *definition.kwonlyargs)}
+        extra_keywords = []
         for name, value in keywords.items():
-            if name not in named or name in bound:
+            if name in bound:
                 return None
-            bound[name] = value
-        if len(bound) != len(positional) + len(params.kwonlyargs):
-            return None
-        saved_bindings, saved_cell = self.bindings, self.cell
-        self.bindings = {**self.module_bindings, **bound}
-        self.cell = cell
-        self.active_helpers.add(callee.key)
+            if name in named:
+                bound[name] = value
+            elif definition.kwarg is not None:
+                extra_keywords.append(value)
+            else:
+                return None
+        defaults = dict(zip([param.arg for param in positional[len(positional) - len(definition.defaults):]],
+                            definition.defaults))
+        defaults.update((param.arg, default) for param, default
+                        in zip(definition.kwonlyargs, definition.kw_defaults) if default is not None)
+        saved = (self.bindings, self.cell)
+        self.bindings = dict(function.analyzer.module_bindings)
+        self.cell = function.cell
         try:
-            return self.expression(expression)
+            # Defaults are evaluated in the function's module.
+            for name, default in defaults.items():
+                if name not in bound:
+                    bound[name] = self.expression(default)
         finally:
-            self.active_helpers.remove(callee.key)
-            self.bindings, self.cell = saved_bindings, saved_cell
+            self.bindings, self.cell = saved
+        if len(bound) != len(positional) + len(definition.kwonlyargs):
+            return None
+        if definition.vararg is not None:
+            bound[definition.vararg.arg] = self.value(extra, items=extra)
+        if definition.kwarg is not None:
+            bound[definition.kwarg.arg] = self.value(extra_keywords)
+
+        frame = Frame(function, self.location(node, "PG006", ""), self.loop_depth, bound)
+        self.called.add(function.node)
+        self.bindings = {**function.analyzer.module_bindings, **bound}
+        self.cell = function.cell
+        self.frames.append(frame)
+        try:
+            self.visit_block(function.node.body)
+            if self.project.exhausted and not frame.terminated:
+                # Out of budget: keep everything the body computed so far.
+                module = function.analyzer.module_bindings
+                frame.returns.append(self.value(
+                    value for name, value in self.bindings.items() if module.get(name) is not value
+                ))
+        finally:
+            self.frames.pop()
+            self.bindings, self.cell = saved
+        # Changes made in place to an argument are visible to the caller.
+        for argument in [*args, *keywords.values()]:
+            latest = argument
+            while latest.key in self.mutated:
+                latest = self.mutated[latest.key]
+            if latest is not argument:
+                for name, binding in list(self.bindings.items()):
+                    if binding is argument:
+                        self.bindings[name] = latest
+        return self.combine(frame.returns)
+
+    def call_project_function(self, node, owner, callee, method, qualified, args, keywords):
+        if owner is None:
+            return self.call_function(callee, node, args, keywords)
+        module = self.project.module_values.get(owner.key)
+        if not qualified and module is None:
+            return None  # a method of a local object, not a module function
+        target = self.value((owner,), qualified=qualified)
+        if module is not None:
+            self.project.aliases[target.key] = (module, method)
+        return self.call_function(target, node, args, keywords)
+
+    def combine(self, returns):
+        if not returns:
+            return self.value()
+        if len(returns) == 1:
+            return returns[0]
+        sizes = {len(result.items) for result in returns}
+        if len(sizes) == 1 and 0 not in sizes:
+            items = tuple(self.value(parts) for parts in zip(*(r.items for r in returns)))
+            return self.value(returns, items=items)
+        return self.value(returns)
 
     visit_AsyncFunctionDef = visit_FunctionDef
 
@@ -298,6 +653,7 @@ class Analyzer(ast.NodeVisitor):
                 original = self.name(base.id)
                 # Column assignment keeps the rows, so concatenated pieces survive.
                 updated = self.value((original, value), pieces=original.pieces)
+                self.mutated[original.key] = updated
                 for name, binding in self.bindings.items():
                     if binding is original:
                         self.bindings[name] = updated
@@ -305,10 +661,15 @@ class Analyzer(ast.NodeVisitor):
     def expression(self, node):
         if isinstance(node, ast.Name):
             return self.name(node.id)
+        if isinstance(node, ast.Constant):
+            return self.value(constant=(node.value,))
         if isinstance(node, ast.Attribute):
             owner = self.expression(node.value)
             qualified = f"{owner.qualified}.{node.attr}" if owner.qualified else ""
-            return self.value((owner,), qualified=qualified)
+            result = self.value((owner,), qualified=qualified)
+            if owner.key in self.project.module_values:
+                self.project.aliases[result.key] = (self.project.module_values[owner.key], node.attr)
+            return result
         if isinstance(node, ast.Call):
             return self.call(node)
         if isinstance(node, ast.Subscript):
@@ -364,15 +725,23 @@ class Analyzer(ast.NodeVisitor):
         args = [self.expression(arg) for arg in node.args]
         keywords = {kw.arg: self.expression(kw.value) for kw in node.keywords}
         parts = [*args, *keywords.values()]
-        if isinstance(node.func, ast.Name):
-            result = self.call_helper(callee, node, args, keywords)
-            if result is not None:
-                return result
         if qualified == "sklearn.model_selection.train_test_split":
             return self.split(args)
         if qualified in self.index_splits:
             source = args[0] if args else keywords.get("X")
             return self.split([source]) if source is not None else self.value()
+        result = self.call_project_function(node, owner, callee, method, qualified, args, keywords)
+        if result is not None:
+            return result
+        if (isinstance(node.func, ast.Name) and node.func.id == "next" and not callee.qualified
+                and args and args[0].key in self.pending_splits):
+            return self.split([self.pending_splits[args[0].key]])
+        if owner and method == "split" and owner.qualified in HOLDOUT_SPLITTERS:
+            source = args[0] if args else keywords.get("X")
+            result = self.value(parts)
+            if source is not None:
+                self.pending_splits[result.key] = source
+            return result
 
         package, _, member = qualified.rpartition(".")
         if package == "pandas" and member in PANDAS_READERS:
@@ -387,7 +756,7 @@ class Analyzer(ast.NodeVisitor):
         if package.split(".")[0] == "imblearn" and member[:1].isupper():
             return self.value(parts, qualified=qualified)
         if package == "sklearn.model_selection":
-            if qualified in CV_SEARCHES:
+            if qualified in CV_SEARCHES or qualified in HOLDOUT_SPLITTERS:
                 return self.value(qualified=qualified)
             if member in CV_FUNCTIONS:
                 features = args[1] if len(args) > 1 else keywords.get("X")
@@ -439,13 +808,14 @@ class Analyzer(ast.NodeVisitor):
             return result
 
         statistic = self.statistic_name(node, owner, method)
-        if statistic and not (owner.qualified or owner.partitions & SPLIT_PARTITIONS):
+        # Training rows can still be split again, into fit and validation parts.
+        if statistic and not (owner.qualified or owner.partitions & (SPLIT_PARTITIONS - {"train"})):
             if "with_test" in owner.partitions:
                 diagnostic = self.location(
                     node, "PG003", f"{statistic} is computed on data combined with the test file"
                 )
                 return self.value((owner, *parts), test_statistics=(diagnostic,))
-            if not owner.partitions:
+            if not owner.partitions - {"train"}:
                 diagnostic = self.location(
                     node, "PG003", f"{statistic} contributes a statistic computed before the split"
                 )
@@ -456,6 +826,7 @@ class Analyzer(ast.NodeVisitor):
             kw.arg == "inplace" and isinstance(kw.value, ast.Constant) and kw.value.value is True
             for kw in node.keywords
         ):
+            self.mutated[owner.key] = result
             self.bind(node.func.value, result)
         if owner and method == "sample" and (
             self.keyword_is(node, "replace", True) or self.keyword_above(node, "frac", 1)
@@ -629,13 +1000,24 @@ class Analyzer(ast.NodeVisitor):
             self.record_event(self.groups[group_id], node, min(models) if models else None)
 
     def record_event(self, group, node, identity):
-        group.events.append((self.location(node, "PG006", ""), identity, self.loop_depth > 0))
+        in_loop = self.loop_depth > 0
+        site = self.location(node, "PG006", "")
+        if self.frames:
+            # Report where the repetition is visible: the outermost call, or the
+            # first call or statement that sits inside a loop.
+            positions = [(frame.call_site, frame.loop_depth) for frame in self.frames]
+            positions.append((site, self.loop_depth))
+            site = positions[0][0]
+            if in_loop:
+                site = next(position for position, depth in positions if depth > 0)
+        group.events.append((site, identity, in_loop))
 
     def fit(self, node, method, source, *, retains_state=False):
         transformed = self.value((source,))
         if source.partitions & HELD_OUT:
             target = ("data combined with the test file" if "with_test" in source.partitions
-                      else "a held-out test partition")
+                      else "a held-out test partition" if "test" in source.partitions
+                      else "a held-out validation partition")
             self.diagnostics.add(self.location(node, "PG002", f"{method} learns from {target}"))
         else:
             diagnostic = self.location(node, "PG001", f"{method} learns from data before it is split")
@@ -667,6 +1049,8 @@ class Analyzer(ast.NodeVisitor):
             roots=set(),
             excluded=any(source.lineage & self.parameters for source in args),
             events=[],
+            origin=self.defining,
+            validation=nested,
         )
         self.groups.append(group)
         for source in args:
@@ -691,14 +1075,26 @@ class Analyzer(ast.NodeVisitor):
 
         Following Yang et al. (ASE 2022), held-out data evaluated by several models
         or repeatedly in a loop acts as validation data. Leakage is reported only
-        when no held-out set is used as a single-model test set.
+        when no held-out set is used as a single-model test set. Validation sets
+        carved from training data are meant for selection and are not considered.
         """
+        # Functions never called here, such as entry points passed by reference, are
+        # analyzed with placeholder arguments. Later definitions usually call earlier
+        # ones, so analyzing them first lets their callees use real arguments.
+        for function in reversed(self.deferred):
+            if function.node not in self.called:
+                self.project.budget = INLINE_BUDGET
+                self.cell = function.cell
+                self.analyze_body(function.node)
         repeated, single = [], False
         for group in self.groups:
+            if group.origin is not None and group.origin in self.called:
+                continue  # analyzed again with the real arguments at a call site
             if group.swapped:
                 continue  # both parts trained and evaluated in turn: cross-validation
             self.diagnostics.update(group.test_fits)
-            if group.excluded or not group.events:
+            # Validation data exists to be reused for selection; only test sets count.
+            if group.excluded or group.validation or not group.events:
                 continue
             first = next((model for _, model, _ in group.events if model is not None), None)
             site = next((location for location, model, in_loop in group.events
