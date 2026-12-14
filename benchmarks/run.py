@@ -10,7 +10,7 @@ import sys
 from tempfile import TemporaryDirectory
 from time import perf_counter
 
-RULES = ('PG001', 'PG002', 'PG003', 'PG004')
+RULES = ('PG001', 'PG002', 'PG003', 'PG004', 'PG005', 'PG006')
 
 
 def score(rows):
