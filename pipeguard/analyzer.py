@@ -76,6 +76,8 @@ MAX_HELPER_DEPTH = 8
 # function and per scan, so call chains with large fan-out stay fast.
 INLINE_BUDGET = 5_000
 TOTAL_INLINE_BUDGET = 40_000
+# Statements analyzed for calls in the top-level code of each imported module.
+MODULE_BUDGET = 1_000
 MAX_MODULES = 200
 # Top-level packages handled by the rules themselves, never searched for in the project.
 EXTERNAL_PACKAGES = {
@@ -144,6 +146,8 @@ class Group:
 def suppressions(source):
     """Map line numbers to suppressed codes; None suppresses every rule."""
     found = {}
+    if "pipeguard:" not in source:
+        return found  # tokenizing is slow, and most files have no comments for Pipeguard
     try:
         for token in tokenize.generate_tokens(io.StringIO(source).readline):
             if token.type == tokenize.COMMENT:
@@ -260,10 +264,16 @@ class Project:
         except (OSError, UnicodeDecodeError, SyntaxError, ValueError, RecursionError, MemoryError):
             return None
         module = Analyzer(project=self, path=path)
+        # Top-level code of an imported module gets its own budget. Taking it from the
+        # scanned file's budget would hide leaks there when an import is expensive.
+        saved = (self.budget, self.total)
+        self.total = MODULE_BUDGET
         try:
             module.visit(tree)
         except RecursionError:
             return None
+        finally:
+            self.budget, self.total = saved
         self.suppressions[str(path)] = suppressions(source)
         self.modules[path] = module
         return module
@@ -507,7 +517,10 @@ class Analyzer(ast.NodeVisitor):
             if not self.file:  # imported modules only provide functions
                 self.deferred.append(function)
             return
-        self.analyze_body(node)
+        # Findings inside imported modules come only from calls into them, so
+        # methods, decorated and nested functions there need no analysis of their own.
+        if not self.file:
+            self.analyze_body(node)
         self.bindings[node.name] = self.value()
 
     def analyze_body(self, node):

@@ -159,7 +159,7 @@ Each call is analyzed with the caller's own arguments, so one helper can be clea
 
 A function that is never called is still checked once on its own, with unknown parameters. In that case a split of its parameters is treated as a validation split.
 
-What is not followed: methods and classes, functions stored in dicts or lists, `functools.partial`, decorated functions, nested functions, `*args` and `**kwargs` at the call site, and modules outside the project. A call back into a function that is already being analyzed is treated as an unknown call. Expansion stops after eight nested calls, after 5,000 analyzed statements for one top-level statement and after 40,000 for the whole scan. Past those limits, analysis continues with what has been learned so far, so some leaks in very large call graphs are missed. Variables bound by a `for` loop are not tied to the iterated data.
+What is not followed: methods and classes, functions stored in dicts or lists, `functools.partial`, decorated functions, nested functions, `*args` and `**kwargs` at the call site, and modules outside the project. A call back into a function that is already being analyzed is treated as an unknown call. Expansion stops after eight nested calls, after 5,000 analyzed statements for one top-level statement and after 40,000 for the whole scan; the top-level code of each imported module has a separate limit of 1,000. Past those limits, analysis continues with what has been learned so far, so some leaks in very large call graphs are missed. Variables bound by a `for` loop are not tied to the iterated data.
 
 ## Accuracy on labelled notebooks
 
