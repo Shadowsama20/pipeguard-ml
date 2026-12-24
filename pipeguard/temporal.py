@@ -42,6 +42,8 @@ KNOWN_AHEAD = {
     "schedule", "scheduled", "season", "weekday", "weekend",
 }
 TARGET_NAME = re.compile(r"(^|[^a-z])(y|target|label|outcome)s?([^a-z]|$)", re.IGNORECASE)
+# A difference stored under such a name is the target; "target_lag_1" is a feature.
+PLAIN_TARGET = re.compile(r"(y|target|label|outcome)s?", re.IGNORECASE)
 WILDCARD = "\0"  # the unknown part of a column name such as f"lag_{i}"
 
 
@@ -410,7 +412,7 @@ class TemporalRules:
             markers = set(markers) | {
                 self.mark(Signal(kind, self.location(node, "PG008", message), origin, origin))
                 for kind, message in created}
-        elif not markers and method not in ("sort_values", "sort_index"):
+        elif not markers and method not in ("assign", "sort_values", "sort_index"):
             return result
         elif method in REDUCERS:
             if opener not in WINDOWS and not across:
@@ -433,8 +435,9 @@ class TemporalRules:
                 held, difference(Columns(frozenset(), True), columns)))
             markers = self.keep_columns(held, columns)
         elif method == "assign":
+            markers = set(held)
             for name, value in self.assigned_values(node, owner, keywords):
-                self.temporal_rename(value, markers := set(markers), name)
+                markers |= self.relabel(self.markers(value), name, True)
         elif method in {"rename", "add_prefix", "add_suffix", "set_axis"}:
             markers = self.renamed(node, method, held)
         elif method in {"sort_values", "sort_index"}:
@@ -502,9 +505,9 @@ class TemporalRules:
         """The column a chain such as df.groupby("id")["sales"] ends in, if literal."""
         while isinstance(node, (ast.Subscript, ast.Attribute, ast.Call)):
             if isinstance(node, ast.Subscript):
-                name = self.text(node.slice)
-                if name is not None:
-                    return name
+                found = self.columns(node.slice)
+                if isinstance(found, Columns) and not found.inverted and len(found.names) == 1:
+                    return next(iter(found.names))
                 node = node.value
             elif isinstance(node, ast.Attribute):
                 if isinstance(node.value, ast.Name) and node.attr not in FRAME_VIEWS | ROW_LABELS:
@@ -553,12 +556,6 @@ class TemporalRules:
             else:
                 yield item.arg, keywords[item.arg]
 
-    def temporal_rename(self, value, markers, name):
-        """Replace a value's own markers by copies named after its new column."""
-        own = self.markers(value)
-        markers -= {key for key in own if not self.signals[key].assigned}
-        markers |= self.relabel(own, name, True)
-
     def renamed(self, node, method, held):
         """Markers after renaming columns; names that cannot be resolved become unknown."""
         mapping = argument(node, 0, "mapper") if method == "rename" else None
@@ -605,7 +602,8 @@ class TemporalRules:
         if features is None:
             return
         lags = [self.signals[key].finding for key in self.markers(features)
-                if self.signals[key].kind == "lag"]
+                if self.signals[key].kind == "lag"
+                and not PLAIN_TARGET.fullmatch(self.signals[key].column or "")]
         if not lags:
             return
         first = min(lags)

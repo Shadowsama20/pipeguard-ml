@@ -214,6 +214,24 @@ class ShuffledSplitTests(unittest.TestCase):
             train_test_split(Z.drop(columns=["lag", "back"]), df["sales"])
         """), [2, 5])
 
+    def test_chained_assign_and_renamed_lags(self):
+        self.assertEqual(lines("""\
+            Z = df.assign(lag=lambda d: d["sales"].shift(1)).dropna().reset_index(drop=True)
+            train_test_split(Z.drop(columns="sales"), Z["sales"])
+            lagged = df[["sales"]].shift(1).rename(columns={"sales": "lag"})
+            both = pd.concat([df, lagged], axis=1)
+            train_test_split(both[["price"]], df["sales"])
+            train_test_split(both[["price", "lag"]], df["sales"])
+        """), [2, 6])
+
+    def test_difference_stored_as_the_target_of_one_frame(self):
+        self.assertEqual(lines("""\
+            df["target"] = df["sales"].diff() > 0
+            train, test = train_test_split(df)
+            df["target_lag_1"] = df["target"].shift(1)
+            train, test = train_test_split(df)
+        """), [4])
+
     def test_supervised_series_helper(self):
         self.assertEqual(lines("""\
             def supervise(data, window, ahead):
