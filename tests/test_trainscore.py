@@ -343,6 +343,14 @@ class TrainingScoreTests(unittest.TestCase):
             m.fit(np.array(train), y)
             print(accuracy_score(y, m.predict(np.array(test))))
         """)
+        self.clean("""\
+            rows = np.zeros((9, 2))
+            for i, path in enumerate(paths):
+                rows[i] = load(path)
+            m = LinearRegression().fit(X, y)
+            print(m.score(X, y))
+            compare(m.predict(rows))
+        """)
         self.reported("""\
             points = np.array([[1], [2], [3]])
             m = LinearRegression().fit(points, [1, 2, 3])

@@ -164,6 +164,9 @@ class TrainingScores:
         """Describe selectors so that equal descriptions select equal rows."""
         parts = []
         for node in nodes:
+            if isinstance(node, ast.Name) and node in self.observed:
+                parts.append(self.observed[node].key)  # the usual case, without a dump
+                continue
             text = ast.dump(node)
             if RANDOM.search(text):
                 return next(self.serial)
@@ -493,7 +496,7 @@ class TrainingScores:
             if any(kw.arg == "oob_score" and not (isinstance(kw.value, ast.Constant) and not kw.value.value)
                    for kw in node.keywords):
                 self.self_checked.add(result.key)
-        if owner is not None and not (package and package in self.analyzer.project.modules):
+        if owner is not None:
             if method in FITS:
                 self.fit(node, owner, result)
             elif method in PREDICTS | SCORES:
@@ -520,14 +523,14 @@ class TrainingScores:
             self.cross_validated(node)
         if name in HARMLESS:
             return
-        if PLOTS.search(name) and any(
+        records = [self.record(argument) for argument in arguments]
+        if any(records) and PLOTS.search(name) and any(
                 self.on_training_rows(record, self.node_rows(argument))
-                for record in map(self.record, arguments) if record is not None
+                for record in records if record is not None
                 for argument in arguments):
             return  # a plot of the model over its training rows
-        for argument, value in zip(arguments, map(self.observed.get, arguments)):
+        for value, record in zip(map(self.observed.get, arguments), records):
             self.escape(value)
-            record = self.record(argument)
             if record is not None:
                 self.escaped |= record.keys
 
@@ -556,7 +559,9 @@ class TrainingScores:
 
     def assigned(self, target, original, updated, value):
         """An item or attribute of a value was assigned: updated replaces original."""
-        self.row_tokens[updated.key] = self.rows(original)
+        rows = self.rows(original)
+        # An array of zeros that is filled in no longer holds typed rows.
+        self.row_tokens[updated.key] = self.token("filled", updated.key) if rows in self.typed else rows
         if original.key in self.unpacked:
             self.unpacked.add(updated.key)
         self.roots[updated.key] = self.root(original.key)
