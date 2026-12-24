@@ -43,3 +43,42 @@ jobs:
       - name: Run cross-file benchmark regression gate
         working-directory: ${{ runner.temp }}
         run: python -I "$GITHUB_WORKSPACE/benchmarks/run.py" --corpus "$GITHUB_WORKSPACE/benchmarks/cases_v3.json" --check
+
+  integrations:
+    name: GitHub Action and pre-commit hook
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Write a leaky script
+        run: |
+          mkdir sample
+          cat > sample/train.py <<'PYTHON'
+          from sklearn.model_selection import train_test_split
+          from sklearn.preprocessing import StandardScaler
+          X = StandardScaler().fit_transform(X)
+          a, b = train_test_split(X)
+          PYTHON
+      - uses: ./
+        id: pipeguard
+        with:
+          paths: sample
+          fail-on-findings: "false"
+      - name: Check the action's report
+        env:
+          CODE: ${{ steps.pipeguard.outputs.exit-code }}
+          REPORT: ${{ steps.pipeguard.outputs.sarif-file }}
+        run: |
+          [ "$CODE" = 1 ]
+          jq -e '.runs[0].results | length == 1 and .[0].ruleId == "PG001"' "$REPORT"
+      - name: Check the pre-commit hook
+        shell: bash  # with pipefail
+        run: |
+          python3 -m venv "$RUNNER_TEMP/pre-commit"
+          "$RUNNER_TEMP/pre-commit/bin/pip" install --quiet pre-commit==4.7.0
+          status=0
+          "$RUNNER_TEMP/pre-commit/bin/pre-commit" try-repo . pipeguard \
+            --files sample/train.py README.md | tee output.txt || status=$?
+          [ "$status" = 1 ]
+          grep -F 'sample/train.py:3:5: PG001' output.txt

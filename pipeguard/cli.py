@@ -8,7 +8,9 @@ import re
 import sys
 import tokenize
 
+from . import __version__
 from .analyzer import RULE_CODE, Analyzer, parse, suppressions
+from .report import FORMATS, finding_file, to_json, to_sarif
 
 
 SUFFIXES = {".py", ".ipynb"}
@@ -150,7 +152,7 @@ def scan(path, index_splits=()):
 def describe(path, finding):
     """One output line; findings in imported files name the call that reached them."""
     if finding.path:
-        location = finding.path if Path(path).is_absolute() else os.path.relpath(finding.path)
+        location = finding_file(path, finding)
         suffix = f" (reached from {path}, {finding.via})" if finding.via else ""
     else:
         location = f"{path}:cell {finding.cell}" if finding.cell else str(path)
@@ -169,6 +171,15 @@ def main(argv=None):
         "--ignore", action="append", default=[], metavar="CODE",
         help="skip a rule everywhere, for example --ignore PG006 (repeatable)",
     )
+    parser.add_argument(
+        "--format", choices=FORMATS, default="text",
+        help="output format (default: text); sarif is for GitHub code scanning",
+    )
+    parser.add_argument(
+        "--output", type=Path, metavar="FILE",
+        help="write findings to FILE instead of standard output; errors still go to standard error",
+    )
+    parser.add_argument("--version", action="version", version=f"pipeguard {__version__}")
     options = parser.parse_args(argv)
     ignored = {code.upper() for code in options.ignore}
     if any(not RULE_CODE.fullmatch(code) for code in ignored):
@@ -177,16 +188,37 @@ def main(argv=None):
            for name in options.index_split):
         parser.error("--index-split requires a fully qualified module and function")
     status = 0
+    # Text goes to the terminal file by file; other reports are written once complete.
+    stream = options.format == "text" and not options.output
+    results, problems = [], []
     try:
         for path in discover(options.paths):
             diagnostics, errors = scan(path, options.index_split)
             diagnostics = [d for d in diagnostics if d.code not in ignored]
-            for finding in diagnostics:
-                print(describe(path, finding))
+            results += [(path, finding) for finding in diagnostics]
+            problems += errors
+            if stream:
+                for finding in diagnostics:
+                    print(describe(path, finding))
             for error in errors:
                 print(error, file=sys.stderr)
             status = max(status, 2 if errors else int(bool(diagnostics)))
     except (OSError, ValueError) as error:
+        print(error, file=sys.stderr)
+        problems.append(str(error))
+        status = 2
+    if stream:
+        return status
+    if options.format == "text":
+        report = "".join(describe(path, finding) + "\n" for path, finding in results)
+    else:
+        report = (to_json if options.format == "json" else to_sarif)(results, problems)
+    if not options.output:
+        print(report, end="")
+        return status
+    try:
+        options.output.write_text(report, encoding="utf-8", errors="backslashreplace")
+    except OSError as error:
         print(error, file=sys.stderr)
         return 2
     return status
