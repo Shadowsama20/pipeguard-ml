@@ -283,8 +283,7 @@ class ClassAnalysis:
 
     def super_object(self, node):
         """The instance behind super() in the method being analyzed, or None."""
-        if not (self.frames and isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-                and node.func.id == "super" and "super" not in self.bindings):
+        if not (self.frames and isinstance(node, ast.Call) and self.is_builtin(node.func, "super")):
             return None
         method = self.frames[-1].function
         parameters = [*method.node.args.posonlyargs, *method.node.args.args]

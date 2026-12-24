@@ -210,6 +210,8 @@ class Project:
         self.suppressions: dict[str, dict] = {}
         self.functions: dict[int, "Function | ProjectClass"] = {}
         self.instances: dict[int, object] = {}
+        # Values of names read before any assignment, such as built-in functions.
+        self.unassigned: set[int] = set()
         # Values naming a module file, and names imported relative to a package.
         self.module_values: dict[int, Path] = {}
         self.aliases: dict[int, tuple[Path, str]] = {}
@@ -380,7 +382,13 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
     def name(self, name):
         if name not in self.bindings:
             self.bindings[name] = self.value()
+            self.project.unassigned.add(self.bindings[name].key)
         return self.bindings[name]
+
+    def is_builtin(self, node, *names):
+        """True when node is one of these built-in functions, not a variable of that name."""
+        return (isinstance(node, ast.Name) and node.id in names
+                and self.name(node.id).key in self.project.unassigned)
 
     def visit_Import(self, node):
         for alias in node.names:
@@ -469,6 +477,25 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
         body_ends, frame.terminated = frame.terminated, False
         self.visit_block(node.orelse)
         frame.terminated = body_ends and frame.terminated
+
+    def visit_Match(self, node):
+        subject = self.expression(node.subject)
+        frame = self.frames[-1] if self.frames else None
+        ends = True
+        for case in node.cases:
+            for pattern in ast.walk(case.pattern):
+                if isinstance(pattern, (ast.MatchAs, ast.MatchStar)) and pattern.name:
+                    self.bindings[pattern.name] = self.value((subject,))
+            if case.guard is not None:
+                self.expression(case.guard)
+            self.visit_block(case.body)
+            if frame is not None:
+                ends, frame.terminated = ends and frame.terminated, False
+        if frame is not None:
+            # Without a final "case _:" no case may match.
+            pattern = node.cases[-1].pattern
+            frame.terminated = (ends and node.cases[-1].guard is None
+                                and isinstance(pattern, ast.MatchAs) and pattern.pattern is None)
 
     def truth(self, node):
         """True or False for a literal or a literal-valued parameter, otherwise None."""
@@ -575,6 +602,10 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
         # A split of data passed in by a caller is usually a validation split.
         self.parameters = outer_parameters | keys
         self.defining = outer_defining or node
+        # A return in a function defined inside a followed call does not end that call.
+        frame = self.frames[-1] if self.frames else Frame(None, None, 0, {})
+        outer_flow, frame.returns, frame.terminated = (
+            (frame.returns, frame.terminated), [], False)
         try:
             for statement in node.body:
                 self.visit(statement)
@@ -582,6 +613,9 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
             self.bindings, self.fits = outer_bindings, outer_fits
             self.fitted_inputs, self.parameters = outer_fitted_inputs, outer_parameters
             self.defining = outer_defining
+            returned = frame.returns
+            frame.returns, frame.terminated = outer_flow
+        self.use_states(returned)  # returned to unknown code
 
     def function_for(self, callee, depth=0):
         """The project function a called value refers to, following imports."""
@@ -1327,6 +1361,8 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
             self.check_statistics(features)
 
     def split(self, args):
+        if not args:
+            return self.value()  # train_test_split(**options)
         self.temporal_features(*args[:2])
         items = []
         nested = any(source.partitions & {"train", "validation"} for source in args)

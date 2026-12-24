@@ -378,8 +378,7 @@ class TemporalRules:
         if package == "sklearn.model_selection":
             self.temporal_model_selection(node, member, result, args, keywords)
         if owner is None:
-            if (isinstance(node.func, ast.Name) and node.func.id in {"float", "len", "max", "min", "sum"}
-                    and node.func.id not in self.module_bindings) or (
+            if self.is_builtin(node.func, "float", "len", "max", "min", "sum") or (
                     package == "numpy" and member.removeprefix("nan") in REDUCERS):
                 return self.with_markers(result, ())
             return result
