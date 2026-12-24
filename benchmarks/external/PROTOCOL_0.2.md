@@ -23,6 +23,9 @@ the new code. The authors of the code do not see the corpus until it is scored. 
 first score is reported whatever it is. Cases fixed afterwards are counted separately.
 A case whose expected result contradicts the specification is corrected and listed.
 
+The corpus was finished before any 0.2 code was merged: 90 cases (45 leaky, 45 clean), SHA-256
+`f0670db3aa718bdc25845f334ab68b2340d02ef19fa85bf0ea4b937b62fa9053`.
+
 ## PG006 precision
 
 - Sample: 40 of the 109 development notebooks where `d440bb3` reports PG006, and 16 of the
