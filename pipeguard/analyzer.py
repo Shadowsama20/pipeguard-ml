@@ -9,6 +9,8 @@ import re
 import tokenize
 import warnings
 
+from .learned import CALIBRATION, Flow, LearnedMixin
+
 
 PREPROCESSOR_MODULES = {
     "compose", "decomposition", "feature_extraction", "feature_selection", "impute",
@@ -44,7 +46,8 @@ LEGACY_MODULES = {
 # Methods that call a function on a frame, its columns or its groups.
 FRAME_CALLBACKS = {"apply", "transform", "agg", "aggregate"}
 CV_FUNCTIONS = {"cross_val_score", "cross_validate", "cross_val_predict"}
-CV_SEARCHES = {"sklearn.model_selection.GridSearchCV", "sklearn.model_selection.RandomizedSearchCV"}
+CV_SEARCHES = {"sklearn.model_selection.GridSearchCV", "sklearn.model_selection.RandomizedSearchCV",
+               CALIBRATION}
 FIT_METHODS = {"fit", "fit_transform", "partial_fit"}
 MODEL_FIT_METHODS = {"fit", "partial_fit", "fit_predict"}
 PREDICT_METHODS = {"predict", "predict_proba", "predict_log_proba", "decision_function"}
@@ -193,6 +196,7 @@ class Project:
 
     def __init__(self, index_splits=()):
         self.keys = count()
+        self.flow = Flow()
         self.index_splits = frozenset(index_splits)
         self.modules: dict[Path, "Analyzer | None"] = {}
         self.suppressions: dict[str, dict] = {}
@@ -279,7 +283,7 @@ class Project:
         return module
 
 
-class Analyzer(ast.NodeVisitor):
+class Analyzer(LearnedMixin, ast.NodeVisitor):
     def __init__(self, index_splits=(), *, project=None, path=None):
         self.project = project or Project(index_splits)
         # Imported modules report findings at their own path; the scanned file uses "".
@@ -332,6 +336,7 @@ class Analyzer(ast.NodeVisitor):
               statistics=(), items=(), test_statistics=(), pieces=(), constant=()):
         parts = tuple(parts)
         key = next(self.next_key)
+        self.record_value(key, parts, qualified, constant)
         return Value(
             key,
             frozenset({key}).union(*(part.lineage for part in parts)),
@@ -417,6 +422,8 @@ class Analyzer(ast.NodeVisitor):
         if self.frames:
             self.frames[-1].returns.append(result)
             self.frames[-1].terminated = True
+        else:
+            self.use_states((result,))  # returned to unknown code
 
     def visit_Raise(self, node):
         self.generic_visit(node)
@@ -691,6 +698,7 @@ class Analyzer(ast.NodeVisitor):
                             self.column_fits[key] = column
                 # Column assignment keeps the rows, so concatenated pieces survive.
                 updated = self.value((original, value), pieces=original.pieces)
+                self.assign_column(target, original, value, updated)
                 self.mutated[original.key] = updated
                 for name, binding in self.bindings.items():
                     if binding is original:
@@ -735,6 +743,7 @@ class Analyzer(ast.NodeVisitor):
             owner = self.expression(node.value)
             qualified = f"{owner.qualified}.{node.attr}" if owner.qualified else ""
             result = self.value((owner,), qualified=qualified)
+            self.project.flow.attributes[result.key] = node.attr
             if owner.key in self.project.module_values:
                 self.project.aliases[result.key] = (self.project.module_values[owner.key], node.attr)
             return result
@@ -746,7 +755,9 @@ class Analyzer(ast.NodeVisitor):
                 index = node.slice.value
                 if -len(owner.items) <= index < len(owner.items):
                     return owner.items[index]
-            result = self.value((owner, self.expression(node.slice)))
+            index = self.expression(node.slice)
+            result = self.value((owner, index))
+            self.select(result, owner, index)
             kept = self.labels(node.slice)
             if kept is not None and isinstance(node.slice, (ast.List, ast.Tuple)):
                 result = self.without_columns(result, kept=kept)
@@ -760,6 +771,7 @@ class Analyzer(ast.NodeVisitor):
             self.bind(node.target, value)
             return value
         if isinstance(node, ast.Lambda):
+            self.use_closure(node)
             return self.value()
         if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
             self.loop_depth += 1
@@ -815,6 +827,9 @@ class Analyzer(ast.NodeVisitor):
             source = args[0] if args else keywords.get("X")
             return self.split([source]) if source is not None else self.value()
         result = self.call_project_function(node, owner, callee, method, qualified, args, keywords)
+        if result is not None:
+            return result
+        result = self.library_call(node, owner, callee, method, qualified, args, keywords, parts)
         if result is not None:
             return result
         if (isinstance(node.func, ast.Name) and node.func.id == "next" and not callee.qualified
@@ -910,6 +925,7 @@ class Analyzer(ast.NodeVisitor):
                 transformed = self.fit(node, method, source, retains_state=retains_state)
                 if owner.key in self.target_encoders:
                     self.target_fits.update(self.fits.get(transformed.key, ()))
+                self.remember_fit(owner, method, source, transformed, retains_state)
                 self.fitted_inputs[owner.key] = (source.key, transformed)
                 self.fitted_expressions[owner.key] = self.expression_text(node, "X")
                 return transformed if method == "fit_transform" else owner
@@ -937,6 +953,7 @@ class Analyzer(ast.NodeVisitor):
 
         result = self.value(([owner] if owner else []) + parts)
         if owner and method == "drop":
+            self.drop_columns(node, owner, result, args, keywords)
             dropped = None
             for keyword in node.keywords:
                 if keyword.arg == "columns":
@@ -993,7 +1010,9 @@ class Analyzer(ast.NodeVisitor):
             diagnostic = self.location(
                 node, "PG003", f"{statistic} contributes a statistic computed before the split"
             )
-            return self.value((source, *parts), statistics=(diagnostic,))
+            result = self.value((source, *parts), statistics=(diagnostic,))
+            self.record_statistic(result, source, statistic, diagnostic)
+            return result
         return None
 
     @staticmethod
@@ -1038,7 +1057,9 @@ class Analyzer(ast.NodeVisitor):
         name = self.path_name(path)
         stem = name.replace("\\", "/").rsplit("/", 1)[-1].split(".")[0].lower()
         test_file = bool(stem) and TEST_FILE.search(stem) is not None
-        return self.value(parts, partitions=("test_file",) if test_file else ())
+        result = self.value(parts, partitions=("test_file",) if test_file else ())
+        self.project.flow.reads.add(result.key)
+        return result
 
     def path_name(self, node):
         """Best-effort final path component of a literal, f-string, join or Path."""
@@ -1193,6 +1214,7 @@ class Analyzer(ast.NodeVisitor):
                 self.overlaps[key] for key in features.lineage if key in self.overlaps
             )
             self.diagnostics.update(features.test_statistics)
+            self.check_statistics(features)
 
     def split(self, args):
         items = []
@@ -1214,7 +1236,7 @@ class Analyzer(ast.NodeVisitor):
                 found = self.fits.get(key, ())
                 if target_only and key not in features:
                     found = [diagnostic for diagnostic in found if diagnostic not in self.target_fits]
-                self.diagnostics.update(found)
+                self.diagnostics.update(self.reported_fits(key, found))
                 if key in self.overlaps:
                     self.diagnostics.add(self.overlaps[key])
             self.diagnostics.update(source.statistics)
