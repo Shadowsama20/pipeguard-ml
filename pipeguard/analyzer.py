@@ -12,11 +12,12 @@ import warnings
 from .frameworks import (
     KERAS_FIT_METHODS, KERAS_TRANSFORM_METHODS, PACKAGES, SOURCE_NAMES, Frameworks,
 )
-from .temporal import TemporalRules
-from .entities import SPLITTERS, GroupLeakage
+from .temporal import WINDOWS, TemporalRules
+from .entities import GroupLeakage
 from .classes import ClassAnalysis, ProjectClass
 from .learned import CALIBRATION, Flow, LearnedMixin
 from .trainscore import TrainingScores
+from .splits import FOLD_SPLITTERS, ManualSplits
 
 
 PREPROCESSOR_MODULES = {
@@ -77,11 +78,6 @@ ROW_CHANGING = {
 }
 HELD_OUT = {"test", "validation", "with_test"}
 SPLIT_PARTITIONS = {"train", "test", "validation"}
-# Single holdout splitters: next(GroupShuffleSplit(...).split(X)) yields one split.
-HOLDOUT_SPLITTERS = {
-    f"sklearn.model_selection.{name}"
-    for name in ("ShuffleSplit", "StratifiedShuffleSplit", "GroupShuffleSplit")
-}
 MAX_HELPER_DEPTH = 8
 # Statements analyzed inside called functions, per top-level statement or uncalled
 # function and per scan, so call chains with large fan-out stay fast.
@@ -293,7 +289,7 @@ class Project:
         return module
 
 
-class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMixin, ast.NodeVisitor):
+class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMixin, ManualSplits, ast.NodeVisitor):
     def __init__(self, index_splits=(), *, project=None, path=None):
         self.project = project or Project(index_splits)
         # Imported modules report findings at their own path; the scanned file uses "".
@@ -337,6 +333,7 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
         self.temporal_setup()
         self.init_entities()
         self.scores = TrainingScores(self, self.location)
+        self.init_splits()
 
     def visit_Module(self, node):
         # Only directly declared module-level functions are eligible; nested
@@ -518,17 +515,22 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
         self.expression(node)
 
     def visit_For(self, node):
+        depth = self.loop_depth
         self.loop_depth += 1
+        self.enter_loop(node)
         try:
             # Loop variables are not bound to the iterable: an element of a
             # sequence of splits would otherwise mix every partition.
             self.expression(node.test if isinstance(node, ast.While) else node.iter)
             if not isinstance(node, ast.While):
                 self.scores.iterate(node.target, node.iter)
+            if self.bind_folds(node):
+                self.loop_depth = depth
             self.visit_block(node.body)
             self.visit_block(node.orelse)
         finally:
-            self.loop_depth -= 1
+            self.loop_depth = depth
+            self.leave_loop()
             if self.frames:
                 self.frames[-1].terminated = False  # the loop may not run
 
@@ -811,9 +813,9 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
             if kept is not None and isinstance(node.slice, (ast.List, ast.Tuple)):
                 result = self.without_columns(result, kept=kept)
             result = self.temporal_subscript(node, owner, result)
-            self.scores.observe(node, result)
             piece = self.positional_piece(node)
-            return replace(result, partitions=piece.partitions) if piece else result
+            result = replace(result, partitions=piece.partitions) if piece else result
+            return self.scores.observe(node, self.split_subscript(node, owner, index, result))
         if isinstance(node, (ast.List, ast.Tuple)):
             items = tuple(self.expression(element) for element in node.elts)
             return self.scores.observe(node, self.value(items, items=items))
@@ -891,11 +893,12 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
         if (isinstance(node.func, ast.Name) and node.func.id == "next" and not callee.qualified
                 and args and args[0].key in self.pending_splits):
             return self.split([self.pending_splits[args[0].key]])
-        if owner and method == "split" and owner.qualified in HOLDOUT_SPLITTERS:
+        if owner and method == "split" and owner.qualified in FOLD_SPLITTERS:
             source = args[0] if args else keywords.get("X")
             result = self.value(parts)
             if source is not None:
                 self.pending_splits[result.key] = source
+                self.note_folds(node, owner, result, source)
             return result
         result = self.framework_call(node, owner, callee, method, qualified, args, keywords)
         if result is not None:
@@ -945,8 +948,11 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
         if package.split(".")[0] == "imblearn" and member[:1].isupper():
             return self.value(parts, qualified=qualified)
         if package == "sklearn.model_selection":
-            if qualified in CV_SEARCHES or member in SPLITTERS:
-                return self.splitter(qualified, args, keywords)
+            if qualified in CV_SEARCHES or qualified in FOLD_SPLITTERS:
+                result = self.splitter(qualified, args, keywords)
+                if qualified in FOLD_SPLITTERS:
+                    self.note_splitter(node, qualified, result)
+                return result
             if member in CV_FUNCTIONS:
                 features = args[1] if len(args) > 1 else keywords.get("X")
                 self.check_cross_validation(features)
@@ -1006,7 +1012,8 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
             return result
 
         statistic = self.statistic_name(node, owner, method)
-        if statistic and not owner.qualified:
+        # df.rolling(7).mean() learns from earlier rows only. PG008 checks what windows can leak.
+        if statistic and not owner.qualified and self.opener(node.func.value) not in WINDOWS:
             result = self.statistic(node, statistic, owner, parts)
             if result is not None:
                 return result
@@ -1042,7 +1049,7 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
             self.evaluate_model(node, owner, method, source, result)
         if owner and owner.pieces and method not in ROW_CHANGING:
             result = replace(result, pieces=owner.pieces)
-        return result
+        return self.split_call(node, owner, method, args, parts, result) if owner else result
 
     @staticmethod
     def keyword_is(node, name, expected):
@@ -1070,6 +1077,7 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
             diagnostic = self.location(
                 node, "PG003", f"{statistic} contributes a statistic computed before the split"
             )
+            self.learned_from[diagnostic] = source.lineage
             result = self.value((source, *parts), statistics=(diagnostic,))
             self.record_statistic(result, source, statistic, diagnostic)
             return result
@@ -1183,6 +1191,7 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
         identity = self.model_identity(node, owner)
         if getattr(node.func, "attr", "") != "fit_predict" and result.key != identity:
             self.same_models[result.key] = identity
+        self.note_training((identity, result.key), source, keywords, parts)
         if source is not None:
             pure_test = "test" in source.partitions and not source.partitions & {"train", "validation"}
             for group in self.groups:
@@ -1247,6 +1256,7 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
         return lineage
 
     def evaluate_metric(self, node, parts):
+        self.note_metric(parts)
         groups = set().union(*(self.held_out_groups(part) for part in parts))
         if not groups:
             return

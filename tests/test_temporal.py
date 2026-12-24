@@ -19,15 +19,18 @@ df = pd.read_csv("sales.csv", parse_dates=["date"]).sort_values("date")
 """
 
 
-def lines(source):
-    """Lines of PG008 findings, counted from the first line after the header."""
+def lines(source, codes=None):
+    """Lines of PG008 findings, or (line, code) for several codes, counted after the header."""
     with TemporaryDirectory() as directory:
         path = Path(directory) / "training.py"
         path.write_text(HEADER + textwrap.dedent(source), encoding="utf-8")
         diagnostics, errors = scan(path)
     if errors:
         raise AssertionError(errors)
-    return [d.line - HEADER.count("\n") for d in diagnostics if d.code == "PG008"]
+    first = HEADER.count("\n")
+    if codes:
+        return [(d.line - first, d.code) for d in diagnostics if d.code in codes]
+    return [d.line - first for d in diagnostics if d.code == "PG008"]
 
 
 class ShuffledSplitTests(unittest.TestCase):
@@ -362,6 +365,26 @@ class FutureFeatureTests(unittest.TestCase):
             df["ahead"] = df["sales"].shift(-1)
             train_test_split(df.drop(columns=["sales"]), df["sales"])
         """), [2, 3])
+
+
+class TrailingWindowTests(unittest.TestCase):
+    def codes(self, feature, split):
+        return lines(f"""\
+            df["feature"] = {feature}
+            X, y = df[["feature"]], df["sales"]
+            a, b, c, d = train_test_split(X, y{split})
+        """, codes=("PG003", "PG004", "PG008"))
+
+    def test_windows_over_earlier_rows_are_not_statistics_of_all_rows(self):
+        for feature in ('df["sales"].rolling(7).mean()', 'df["sales"].expanding().max()',
+                        'df.groupby("shop")["sales"].rolling(7).std().values'):
+            with self.subTest(feature):
+                self.assertEqual(self.codes(feature, ", shuffle=False"), [])
+                self.assertEqual(self.codes(feature, ""), [(3, "PG008")])
+
+    def test_a_statistic_of_a_window_result_is_still_one(self):
+        self.assertEqual(self.codes(
+            'df["sales"] / df["sales"].rolling(7).mean().max()', ", shuffle=False"), [(1, "PG003")])
 
 
 class UnrelatedCodeTests(unittest.TestCase):

@@ -12,6 +12,7 @@ from . import __version__
 from .analyzer import RULE_CODE, Analyzer, parse, suppressions
 from .report import FORMATS, finding_file, to_json, to_sarif
 from .fixes import fix_file, hint
+from .splits import resolve_splits
 
 
 SUFFIXES = {".py", ".ipynb"}
@@ -107,6 +108,7 @@ def scan(path, index_splits=(), source=None):
     analyzer = Analyzer(index_splits, path=path)
     errors = []
     ignored = {}
+    cells = []
     complete = True
     try:
         for cell, source in sources(path) if source is None else [(0, source)]:
@@ -129,6 +131,7 @@ def scan(path, index_splits=(), source=None):
                 continue
             try:
                 analyzer.visit(tree)
+                cells.append((cell, tree))
             except RecursionError:
                 # An interrupted visit can leave scope state inconsistent, so
                 # keep earlier findings but stop analyzing this file.
@@ -141,6 +144,7 @@ def scan(path, index_splits=(), source=None):
     if complete:
         try:
             analyzer.finish()
+            analyzer = resolve_splits(analyzer, cells)
         except RecursionError:
             # Bodies never called are only analyzed here.
             errors.append(f"{path}: too deeply nested to analyze")

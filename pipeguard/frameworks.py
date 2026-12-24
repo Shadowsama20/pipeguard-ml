@@ -218,8 +218,10 @@ class Frameworks:
                 and any(value.qualified.split(".")[0] in KERAS_PACKAGES
                         for value in self.bindings.values())):
             return None
-        self.evaluate_model(node, owner, "evaluate", source, self.value())
-        return self.value()
+        result = self.value()
+        self.evaluate_model(node, owner, "evaluate", source, result)
+        self.note_evaluation(node, owner, "evaluate", [*args, *keywords.values()], result)
+        return result
 
     def evaluated_model(self, group, identity):
         """None for a loaded model that may be a checkpoint of one evaluated before.
