@@ -680,6 +680,8 @@ class Analyzer(ast.NodeVisitor):
             self.bindings[target.id] = value
         elif isinstance(target, (ast.Tuple, ast.List)):
             matched = len(target.elts) == len(value.items)
+            if not matched:
+                self.scores.unpacked.add(value.key)
             for index, element in enumerate(target.elts):
                 self.bind(element, value.items[index] if matched else value)
         elif isinstance(target, (ast.Subscript, ast.Attribute)):

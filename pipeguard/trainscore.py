@@ -111,6 +111,8 @@ class TrainingScores:
         self.diagnostic = diagnostic  # builds a finding from (node, code, message)
         self.observed = {}  # AST node -> the value it last evaluated to
         self.followed = set()  # calls whose function body was analyzed
+        # Values bound to several names at once, as in a, b = load(): told apart by name.
+        self.unpacked = set()
         self.roots = {}  # value after an in-place change -> the original value
         self.tokens = {}
         self.parents = {}  # row token -> the token of the rows it selects from
@@ -148,7 +150,10 @@ class TrainingScores:
         return self.row_tokens[value.key]
 
     def node_rows(self, node):
-        return self.rows(self.observed.get(node))
+        value = self.observed.get(node)
+        if isinstance(node, ast.Name) and value is not None and value.key in self.unpacked:
+            return self.token("name", self.rows(value), node.id)
+        return self.rows(value)
 
     def detail(self, *nodes):
         """Describe selectors so that equal descriptions select equal rows."""
@@ -173,7 +178,7 @@ class TrainingScores:
         if owner is not None and owner.qualified == "numpy.c_":
             elements = index.elts if isinstance(index, ast.Tuple) else [index]
             return next(filter(None, map(self.node_rows, elements)), NEW_ROWS)
-        rows = self.rows(owner)
+        rows = self.node_rows(node.value)
         if isinstance(index, ast.Tuple) and index.elts:
             index = index.elts[0]
         elif self.analyzer.labels(index) is not None and not isinstance(index, ast.Constant):
@@ -197,7 +202,7 @@ class TrainingScores:
                     first = first.elts[0]
                 return self.node_rows(first)
             return NEW_ROWS if package == "numpy" and name in {"arange", "linspace"} else None
-        rows = self.rows(owner)
+        rows = self.node_rows(node.func.value)
         if name in TRANSFORMS and first is not None:
             learned = isinstance(first, (ast.Constant, ast.Lambda))  # df.transform("rank")
             return rows if learned else self.node_rows(first)
@@ -232,12 +237,16 @@ class TrainingScores:
         value = self.observed.get(node)
         if value is None and isinstance(node, ast.Name):
             value = self.analyzer.bindings.get(node.id)  # an assignment target
-        return self.root(value.key) if value is not None else None
+        if value is None:
+            return None
+        if isinstance(node, ast.Name) and value.key in self.unpacked:
+            return (self.root(value.key), "name", node.id)
+        return self.root(value.key)
 
     def record(self, node):
         record = self.records.get(self.reference(node))
         value = self.observed.get(node)
-        if record is None and value is not None:
+        if record is None and value is not None and value.key not in self.unpacked:
             record = self.records.get(self.root(value.key))
         return record
 
@@ -284,13 +293,15 @@ class TrainingScores:
         record.lineage |= source.lineage
         if node.func.attr == "fit":
             record.rows = set()
-        record.rows.add(self.rows(source))
+        record.rows.add(self.node_rows(features))
         record.held_out |= (
             any(name.endswith("CV") for name in predictors)  # validated inside fit
             or bool(ancestry & self.self_checked)
             or any(kw.arg in VALIDATION_KEYWORDS for kw in node.keywords))
         record.unknown_origin |= bool((source.lineage | owner.lineage) & self.analyzer.parameters)
-        self.records[reference] = self.records[self.root(result.key)] = record
+        self.records[reference] = record
+        if result.key not in self.unpacked:
+            self.records[self.root(result.key)] = record
 
     def on_training_rows(self, record, rows):
         while rows is not None:
@@ -313,9 +324,11 @@ class TrainingScores:
         if record is None:
             # A model reached through a container, such as models["a"].score(X_test, y_test).
             self.escaped |= self.holds.get(owner.key, set())
-        training = record is not None and self.on_training_rows(record, self.rows(source))
+        else:
+            record.names |= {name.id for name in ast.walk(node.func.value) if isinstance(name, ast.Name)}
+        training = record is not None and self.on_training_rows(record, self.node_rows(features))
         if method in PREDICTS:
-            unlabelled = source is None or self.rows(source) == NEW_ROWS or (
+            unlabelled = self.node_rows(features) == NEW_ROWS or (
                 "test_file" in source.partitions and not source.partitions & SPLITS)
             kind = "train" if training else "unlabelled" if unlabelled else "other"
             self.predictions[result.key] = Prediction(
@@ -395,12 +408,13 @@ class TrainingScores:
         rows = None
         if isinstance(node, (ast.Attribute, ast.Subscript)):
             owner = self.observed.get(node.value)
+            source = self.node_rows(node.value)
             if isinstance(node, ast.Subscript):
                 rows = self.subscript_rows(node)
             elif node.attr in SAME_ROWS_ATTRIBUTES:
-                rows = self.rows(owner)
+                rows = source
             else:
-                rows = self.token("item", self.rows(owner), node.attr)
+                rows = self.token("item", source, node.attr)
             if owner is not None and owner.key in self.holds:
                 self.holds[value.key] = self.holds[owner.key]
             if self.in_columns:
@@ -472,8 +486,9 @@ class TrainingScores:
         if name in HARMLESS:
             return
         if PLOTS.search(name) and any(
-                self.on_training_rows(record, self.rows(value))
-                for record in map(self.record, arguments) if record is not None for value in values):
+                self.on_training_rows(record, self.node_rows(argument))
+                for record in map(self.record, arguments) if record is not None
+                for argument in arguments):
             return  # a plot of the model over its training rows
         for argument, value in zip(arguments, map(self.observed.get, arguments)):
             self.escape(value)
@@ -507,6 +522,8 @@ class TrainingScores:
     def assigned(self, target, original, updated, value):
         """An item or attribute of a value was assigned: updated replaces original."""
         self.row_tokens[updated.key] = self.rows(original)
+        if original.key in self.unpacked:
+            self.unpacked.add(updated.key)
         self.roots[updated.key] = self.root(original.key)
         self.holds[updated.key] = {self.root(value.key)}.union(
             self.holds.get(original.key, ()), self.holds.get(value.key, ()))

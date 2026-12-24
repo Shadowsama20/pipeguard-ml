@@ -254,6 +254,20 @@ class TrainingScoreTests(unittest.TestCase):
             print(m.score(A, y))
         """)
 
+    def test_unpacked_parts_of_an_unknown_loader(self):
+        self.clean("""\
+            X_train, y_train, X_test, y_test = load()
+            m = LogisticRegression()
+            m.fit(X_train.values, y_train)
+            print(m.score(X_train.values, y_train), m.score(X_test.values, y_test))
+        """)
+        self.reported("""\
+            X_train, y_train, X_test, y_test = load()
+            m = LogisticRegression()
+            m.fit(X_train, y_train)
+            print(m.score(X_train, y_train))
+        """, 4)
+
     def test_rebound_variable_is_another_model(self):
         self.reported("""\
             X_train, X_test, y_train, y_test = train_test_split(X, y)
@@ -273,6 +287,7 @@ class TrainingScoreTests(unittest.TestCase):
             print(accuracy_score(y, m.predict(X)))
             sub = m.predict(test)
         """
+        source = source.rstrip(" ")
         self.reported(source + "            pd.DataFrame({'p': sub}).to_csv('s.csv')\n", 4)
         self.clean(source + "            print(np.mean(sub == test['y']))\n")
         self.clean(source + "            print(rmse(test['y'], sub))\n")
@@ -424,6 +439,7 @@ class TrainingScoreTests(unittest.TestCase):
             def show(model, features, target):
                 print(accuracy_score(target, model.predict(features)))
         """
+        helper = helper.rstrip(" ")
         self.reported(helper + """\
             m = LogisticRegression().fit(X, y)
             show(m, X, y)
