@@ -57,6 +57,21 @@ class Signal:
     origin: "str | None" = None
     # True once the result was written to a named column of a frame.
     assigned: bool = False
+    # Set in the parts of a split frame, for a finding that depends on the model's features.
+    held: "HeldFindings | None" = None
+
+
+@dataclass(eq=False)
+class HeldFindings:
+    """Findings of a split of one whole frame, whose columns include the target.
+
+    They count only for columns a model learns from, which a later fit shows.
+    """
+    parts: set  # keys of the parts of the split
+    signals: list
+    # The split itself, when it is the finding; otherwise the signals are.
+    site: object = None
+    decided: bool = False
 
 
 @dataclass(frozen=True)
@@ -115,6 +130,7 @@ class TemporalRules:
 
     def temporal_setup(self):
         self.signals: dict[int, Signal] = {}
+        self.held_findings: list[HeldFindings] = []
         # Column lists and masks by the key of the value they were assigned from.
         self.column_lists: dict[int, object] = {}
         # What a stored rolling window or groupby object is, by value key.
@@ -144,7 +160,8 @@ class TemporalRules:
     def keep_columns(self, markers, columns):
         """Markers left after selecting columns; an unknown selection keeps no named one."""
         return {key for key in markers if self.signals[key].column is None
-                or columns is not None and self.signals[key].column in columns}
+                or (self.signals[key].column in columns if columns is not None
+                    else self.signals[key].held is not None)}
 
     def without_signals(self, value, labels):
         """The value after its columns with these literal labels are dropped."""
@@ -376,10 +393,10 @@ class TemporalRules:
         owner, method, qualified, args, keywords = details
         package, _, member = qualified.rpartition(".")
         if package == "sklearn.model_selection":
-            self.temporal_model_selection(node, member, result, args, keywords)
+            result = self.temporal_model_selection(node, member, result, args, keywords)
         if owner is None:
             if (isinstance(node.func, ast.Name) and node.func.id in {"float", "len", "max", "min", "sum"}
-                    and node.func.id not in self.module_bindings) or (
+                    and self.function_for(self.name(node.func.id)) is None) or (
                     package == "numpy" and member.removeprefix("nan") in REDUCERS):
                 return self.with_markers(result, ())
             return result
@@ -601,35 +618,86 @@ class TemporalRules:
         elif member == "train_test_split":
             # Options passed as **kwargs or computed at run time may turn shuffling off.
             if args and None not in keywords and (shuffle is None or is_constant(shuffle, True)):
-                self.check_shuffled(node, args[0])
+                lags = self.lags(args[0])
+                if lags and len(args) == 1:
+                    items = self.hold_findings(result.items, lags, self.location(node, "PG008", ""))
+                    return replace(result, items=items)
+                self.report_shuffled(self.location(node, "PG008", ""), lags)
+        return result
 
-    def check_shuffled(self, node, features):
-        if features is None:
-            return
-        lags = [self.signals[key].finding for key in self.markers(features)
+    def lags(self, features):
+        return [self.signals[key] for key in self.markers(features)
                 if self.signals[key].kind == "lag"
                 and not PLAIN_TARGET.fullmatch(self.signals[key].column or "")]
+
+    def check_shuffled(self, node, features):
+        if features is not None:
+            self.report_shuffled(self.location(node, "PG008", ""), self.lags(features))
+
+    def report_shuffled(self, site, lags):
         if not lags:
             return
-        first = min(lags)
+        first = min(signal.finding for signal in lags)
         place = f"cell {first.cell}, line {first.line}" if first.cell else f"line {first.line}"
-        finding = self.location(
-            node, "PG008", f"a shuffled split puts neighbouring rows of a time series in both parts, "
+        finding = replace(
+            site, message=f"a shuffled split puts neighbouring rows of a time series in both parts, "
             f"but features use earlier rows ({first.message} at {place}); split by time")
         # A helper called several times can reach the split with different lags.
         if not any(replace(known, message="") == replace(finding, message="")
                    for known in self.diagnostics if known.code == "PG008"):
             self.diagnostics.add(finding)
 
+    def hold_findings(self, parts, signals, site=None):
+        """Parts of a split frame that carry the signals until a model shows its features."""
+        held = HeldFindings({part.key for part in parts}, signals, site)
+        self.held_findings.append(held)
+        markers = {self.mark(replace(signal, kind="held", held=held)) for signal in signals}
+        return tuple(replace(part, lineage=part.lineage | markers) for part in parts)
+
+    def divide_held(self, source, parts):
+        """Parts of a part: a later fit on them decides about the earlier split too."""
+        markers = {key for key in self.markers(source) if self.signals[key].held}
+        for held in self.held_findings:
+            if source.lineage & held.parts:
+                held.parts.update(part.key for part in parts)
+        return [replace(part, lineage=part.lineage | markers) for part in parts]
+
+    def decide_held(self, features, others=()):
+        """Report held findings for the columns in features, and drop those for other columns."""
+        if not self.held_findings or features is None:
+            return
+        for held in self.held_findings:
+            if any(value.lineage & held.parts for value in (features, *others)):
+                held.decided = True
+                self.report_held(held, [
+                    self.signals[key] for key in self.markers(features) if self.signals[key].held is held])
+
+    def report_held(self, held, signals):
+        if held.site is not None:
+            self.report_shuffled(held.site, signals)
+        else:
+            self.diagnostics.update(signal.finding for signal in signals)
+
+    def finish_temporal(self):
+        """Without a model in sight, any column of a split frame may be a feature."""
+        for held in self.held_findings:
+            if not held.decided:
+                self.report_held(held, held.signals)
+
+    def later_rows(self, features):
+        """Signals of features that a centered window or a backward fill took from later rows."""
+        signals = [self.signals[key] for key in self.markers(features)]
+        dated = any(signal.kind in ("lag", "lead") for signal in signals)
+        return [signal for signal in signals
+                if (signal.kind == "centered" or signal.kind == "bfill" and dated)
+                and not PLAIN_TARGET.fullmatch(signal.column or "")]
+
     def temporal_features(self, features, target=None):
         """Report features computed from later rows, once they reach a split or a model."""
-        signals = [self.signals[key] for key in self.markers(features)]
-        kinds = {signal.kind for signal in signals}
+        self.diagnostics.update(signal.finding for signal in self.later_rows(features))
         targets = {self.signals[key].column for key in self.markers(target)} if target else set()
-        for signal in signals:
-            if signal.kind == "centered" or signal.kind == "bfill" and kinds & {"lag", "lead"}:
-                self.diagnostics.add(signal.finding)
-            elif signal.kind == "lead" and target is not None and signal.assigned:
+        for signal in [self.signals[key] for key in self.markers(features)]:
+            if signal.kind == "lead" and target is not None and signal.assigned:
                 # Shifting back is how targets are made, so any doubt means silence.
                 known_ahead = KNOWN_AHEAD & {
                     word for name in (signal.column, signal.origin or "")

@@ -278,6 +278,17 @@ class NumpyStatisticTests(unittest.TestCase):
             with self.subTest(expression):
                 self.assertEqual(self.codes(expression), set())
 
+    def test_axes_within_one_image_or_series_are_clean(self):
+        for expression in ("X - X.mean(axis=(1, 2), keepdims=True)", "X / X.max(axis=-1)",
+                           "X / np.std(X, axis=(-2, -1), keepdims=True)", "X / X.std(axis=2)",
+                           "X - X.mean(dim=1)"):
+            with self.subTest(expression):
+                self.assertEqual(self.codes(expression), set())
+        for expression in ("X - X.mean(axis=(0, 1))", "X - np.mean(X, axis=(0, 2))",
+                           "X - X.mean(axis=-2)", "X / X.max(axis=0)"):
+            with self.subTest(expression):
+                self.assertEqual(self.codes(expression), {"PG003"})
+
 
 class NotebookTests(unittest.TestCase):
     def test_non_python_notebooks_are_skipped(self):

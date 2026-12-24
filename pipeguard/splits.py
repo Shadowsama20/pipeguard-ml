@@ -60,6 +60,8 @@ class Part:
     # A validation and test part without a training part: valid only when the data
     # they divide is itself held out.
     held_only: bool = False
+    # Models only ever receive this data as the target, as y[:n] in fit(X[:n], y[:n]).
+    target: bool = False
 
 
 class ManualSplits:
@@ -75,6 +77,11 @@ class ManualSplits:
         self.split_events: list[tuple] = []
         # Candidates per argument of one call: X[:n] and y[:n] belong together.
         self.split_calls: list[tuple] = []
+        # Candidates given to models as features, and as anything else.
+        self.used_as_features: set[int] = set()
+        self.used_as_target: set[int] = set()
+        # Keys of split parts that hold only the target.
+        self.target_parts: set[int] = set()
         # Values created for the parts and groups of the plan.
         self.split_parts: dict[tuple, object] = {}
         self.split_groups: dict[tuple, int] = {}
@@ -253,23 +260,31 @@ class ManualSplits:
         inputs = [self.candidates_in(part) for part in parts
                   if not any(part is value for value in monitored)]
         trained = frozenset().union(*inputs)
+        self.note_roles([source], [part for part in parts if part is not source
+                                   and not any(part is value for value in monitored)])
         for identity in identities:
             self.trained_parts[identity] = trained
         self.split_calls.append(tuple(inputs))
         for value in monitored:
             pairs = value.items or (value,)
             for pair in pairs:
+                self.note_roles((pair.items or (pair,))[:1], pair.items[1:])
                 items = [self.candidates_in(item) for item in (pair.items or (pair,))]
                 self.split_calls.append(tuple(items))
                 self.split_events.append((trained, frozenset().union(*items), "monitor"))
             if len(pairs) > 1:
                 self.split_calls.append(tuple(self.candidates_in(item) for item in pairs))
 
+    def note_roles(self, features, others):
+        self.used_as_features.update(*(self.candidates_in(value) for value in features if value))
+        self.used_as_target.update(*map(self.candidates_in, others))
+
     def note_evaluation(self, node, owner, method, parts, result):
         if not self.split_candidates:
             return
         inputs = tuple(self.candidates_in(part) for part in parts)
         evaluated = frozenset().union(*inputs)
+        self.note_roles(parts[:1], parts[1:])
         trained = self.trained_parts.get(self.model_identity(node, owner))
         if method in PREDICTIONS:
             self.predicted_parts[result.key] = (trained, evaluated)
@@ -320,9 +335,14 @@ class ManualSplits:
                                          if not self.learned_from.get(found, frozenset()) & roots))
         return source
 
-    def report_split(self, source):
+    def report_split(self, source, target=False, trains=True):
         """Report what source learned before this split; return its new parts and group."""
+        if target or not trains:
+            # Neighbouring rows matter in the features a model learns from.
+            source = self.with_markers(source, ())
         train, held_out = self.split([source]).items
+        if target:
+            self.target_parts |= {train.key, held_out.key}
         del self.held_out[held_out.key]
         return train, held_out, self.groups.pop()
 
@@ -334,7 +354,8 @@ class ManualSplits:
         key = (plan.member, plan.role)
         if key not in self.split_parts:
             source, targets = self.without_targets(owner)
-            train, held_out, group = self.report_split(source)
+            train, held_out, group = self.report_split(
+                source, plan.target, plan.role == "train")
             part = train if plan.role == "train" else held_out
             for role in plan.held_roles:
                 if (plan.group, role) not in self.split_groups:
@@ -571,6 +592,8 @@ def plan_splits(analyzer):
             trained[member] |= sources
             held[member].add(item)
 
+    features, targets = ({members.find(item) for item in ids(keys)} for keys in (
+        analyzer.used_as_features, analyzer.used_as_target))
     confirmed = {groups.find(member) for member in trained}
     plan, numbers = {}, {}
     for member, items in parts.items():
@@ -614,7 +637,7 @@ def plan_splits(analyzer):
                 plan[candidate.site] = Part(
                     numbers.setdefault(member, len(numbers)),
                     numbers.setdefault(("group", group), len(numbers)),
-                    roles[candidate.id], (), varying, held_only)
+                    roles[candidate.id], (), varying, held_only, member in targets - features)
     # mean = X[:n].mean(); X = X - mean; X[:n]: the same rows, before X was changed.
     training = {(candidate.base[0], candidate.segment): plan[candidate.site]
                 for candidate in candidates.values()

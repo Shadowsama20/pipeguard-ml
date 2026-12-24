@@ -532,6 +532,20 @@ class TrainingScoreTests(unittest.TestCase):
             print(m.score(X, y))  # pipeguard: ignore[PG007]
         """)
 
+    def test_best_model_picked_from_a_container(self):
+        loops = (
+            "for name, model in models.items():\n    model.fit(X, y)\n"
+            "    results[name] = model.score(X, y)\n",
+            "for name in models:\n    models[name].fit(X, y)\n"
+            "    results[name] = models[name].score(X, y)\n",
+        )
+        for models in ('{"lr": LogisticRegression(), "rf": RandomForestClassifier()}', "load_models()"):
+            for loop in loops:
+                with self.subTest(models=models, loop=loop):
+                    source = f"models = {models}\nresults = {{}}\n{loop}best = models[max(results)]\n"
+                    self.clean(source + "print(best.score(X_test, y_test))\n")
+                    self.reported(source + "print(best.score(X, y))\n", 5)
+
 
 if __name__ == "__main__":
     unittest.main()

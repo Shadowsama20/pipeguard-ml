@@ -407,5 +407,54 @@ class UnrelatedCodeTests(unittest.TestCase):
         """), [])
 
 
+class ColumnRoleTests(unittest.TestCase):
+    """A split of a whole frame: only the columns a model learns from count."""
+
+    SPLITS = {
+        "train_test_split": "train, test = train_test_split(df)",
+        "ordered": "train, test = train_test_split(df, shuffle=False)",
+        "slices": "train, test = df[:80], df[80:]",
+        "nested": "rest, test = train_test_split(df)\ntrain, val = train_test_split(rest)",
+    }
+
+    def check(self, columns, split, expected):
+        self.assertEqual(lines(
+            'df["prev"] = df["sales"].shift(1)\n'
+            'df["trend"] = df["sales"].rolling(21, center=True).mean()\n'
+            'df["up"] = (df["trend"] > df["sales"]).astype(int)\n'
+            f'{split}\nmodel = Ridge().fit(train[{columns}], train["up"])\n'
+            f'print(model.score(test[{columns}], test["up"]))\n'), expected)
+
+    def test_columns_no_model_learns_from(self):
+        for name, split in self.SPLITS.items():
+            with self.subTest(name):
+                self.check('["price", "stock"]', split, [])
+
+    def test_columns_a_model_learns_from(self):
+        for name, split in self.SPLITS.items():
+            with self.subTest(name):
+                self.check('["price", "trend"]', split, [2] if name in ("ordered", "slices") else [2, 4])
+        self.check('["price", "prev"]', self.SPLITS["train_test_split"], [4])
+        self.check('["price", "prev"]', self.SPLITS["ordered"], [])
+
+    def test_unknown_columns_or_no_model(self):
+        self.check("features", self.SPLITS["train_test_split"], [2, 4])
+        self.assertEqual(lines("""\
+            df["prev"] = df["sales"].shift(1)
+            train, test = train_test_split(df)
+        """), [2])
+
+    def test_smoothed_target_in_a_manual_split(self):
+        self.assertEqual(lines("""\
+            X, y = df[["price"]], df["sales"].rolling(7, center=True).mean()
+            model = Ridge().fit(X[:80], y[:80])
+            print(model.score(X[80:], y[80:]))
+        """), [])
+        self.assertEqual(lines("""\
+            df["label"] = df["sales"].rolling(7, center=True).mean()
+            train, test = train_test_split(df[["price", "label"]], shuffle=False)
+        """), [])
+
+
 if __name__ == "__main__":
     unittest.main()

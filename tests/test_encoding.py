@@ -139,6 +139,32 @@ class TargetEncoderTests(unittest.TestCase):
             X_train, X_test, y_train, y_test = train_test_split(X, y)
         """), {(7, "PG001")})
 
+    def test_encoding_the_held_out_target(self):
+        self.assertEqual(findings("""\
+            X_train, X_test, y_train, y_test = train_test_split(df[["age"]], df["label"])
+            le = LabelEncoder()
+            y_train = le.fit_transform(y_train)
+            y_test = le.fit_transform(y_test)
+        """), set())
+        self.assertEqual(findings("""\
+            X, y = df[["age"]], df["label"]
+            X_train, X_test, y_train, y_test = X[:80], X[80:], y[:80], y[80:]
+            model = Model().fit(X_train, y_train)
+            print(model.score(X_test, LabelEncoder().fit_transform(y_test)))
+        """), set())
+
+    def test_encoding_a_held_out_feature(self):
+        self.assertEqual(findings("""\
+            X_train, X_test, y_train, y_test = train_test_split(df[["city"]], df["label"])
+            X_test["city"] = LabelEncoder().fit_transform(X_test["city"])
+        """), {(6, "PG002")})
+        self.assertEqual(findings("""\
+            train, test = df[:80], df[80:]
+            model = Model().fit(train[["city"]], train["label"])
+            test["city"] = LabelEncoder().fit_transform(test["city"])
+            print(model.score(test[["city"]], test["label"]))
+        """), {(7, "PG002")})
+
 
 if __name__ == "__main__":
     unittest.main()

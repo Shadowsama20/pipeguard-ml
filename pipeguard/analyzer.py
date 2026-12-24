@@ -179,6 +179,22 @@ def parse(source, filename):
         return ast.parse(source, filename=filename)
 
 
+def within_rows(axis):
+    """True if a literal axis reduces each row alone: 1, "columns", -1 or (1, 2) for images."""
+    if isinstance(axis, (ast.Tuple, ast.List)):
+        # (-2, -1) are the sides of an image; -2 alone is usually the rows of a table.
+        parts = [part.operand if negative(part) else part for part in axis.elts]
+        return bool(parts) and all(map(within_rows, parts))
+    if negative(axis):
+        return isinstance(axis.operand, ast.Constant) and axis.operand.value == 1
+    return isinstance(axis, ast.Constant) and (
+        axis.value == "columns" or type(axis.value) is int and axis.value > 0)
+
+
+def negative(node):
+    return isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub)
+
+
 @dataclass
 class Function:
     """A module-level function whose body can be analyzed at its call sites."""
@@ -994,6 +1010,8 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
             if method in FIT_METHODS and source is not None:
                 # A named estimator also retains learned state after the call.
                 retains_state = method != "fit_transform" or not isinstance(node.func.value, ast.Call)
+                if owner.key in self.target_encoders and self.held_out_target(source):
+                    return self.value((source,)) if method == "fit_transform" else owner
                 transformed = self.fit(node, method, source, retains_state=retains_state)
                 if owner.key in self.target_encoders:
                     self.target_fits.update(self.fits.get(transformed.key, ()))
@@ -1113,11 +1131,11 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
             return None
         if method in STATISTICS:
             # Reducing columns within a row does not learn across samples.
-            axis = next((kw.value for kw in node.keywords if kw.arg == "axis"), None)
+            axis = next((kw.value for kw in node.keywords if kw.arg in ("axis", "dim")), None)
             axis_position = 1 if method == "quantile" else 0
             if axis is None and method != "value_counts" and len(node.args) > axis_position:
                 axis = node.args[axis_position]
-            if isinstance(axis, ast.Constant) and axis.value in (1, "columns"):
+            if within_rows(axis):
                 return None
             return f".{method}()"
         if method in AGGREGATORS:
@@ -1132,12 +1150,11 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
     def numpy_statistic(self, node, member, args, keywords, parts):
         """np.mean(X), like X.mean(), unless it reduces each row or a literal."""
         source = args[0] if args else keywords.get("a")
-        axis = keywords.get("axis")
         position = 2 if member.removeprefix("nan") in ("percentile", "quantile") else 1
-        if axis is None and len(args) > position:
-            axis = args[position]
-        if source is None or source.constant or source.items or (
-                axis is not None and axis.constant in ((1,), (-1,))):
+        axis = next((kw.value for kw in node.keywords if kw.arg == "axis"), None)
+        if axis is None and len(node.args) > position:
+            axis = node.args[position]
+        if source is None or source.constant or source.items or within_rows(axis):
             return None
         return self.statistic(node, f"np.{member}()", source, parts)
 
@@ -1210,6 +1227,7 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
         identity = self.model_identity(node, owner)
         if getattr(node.func, "attr", "") != "fit_predict" and result.key != identity:
             self.same_models[result.key] = identity
+        self.decide_held(source, parts)
         self.note_training((identity, result.key), source, keywords, parts)
         if source is not None:
             pure_test = "test" in source.partitions and not source.partitions & {"train", "validation"}
@@ -1233,6 +1251,11 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
     def report_test_statistics(self, parts):
         for part in parts:
             self.diagnostics.update(part.test_statistics)
+
+    def held_out_target(self, value):
+        """True for y_test: labels encoded on their own teach the features nothing."""
+        held_out = value.lineage & self.held_out.keys()
+        return bool(held_out) and held_out <= self.target_parts
 
     def held_out_groups(self, value):
         return {self.held_out[key] for key in value.lineage if key in self.held_out}
@@ -1316,6 +1339,7 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
         return transformed
 
     def check_cross_validation(self, features):
+        self.decide_held(features)
         if features is not None:
             self.diagnostics.update(
                 self.cv_findings[key] for key in features.lineage if key in self.cv_findings
@@ -1327,7 +1351,10 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
             self.check_statistics(features)
 
     def split(self, args):
-        self.temporal_features(*args[:2])
+        future = self.later_rows(args[0]) if len(args) == 1 else []
+        if len(args) > 1:
+            self.temporal_features(*args[:2])
+            self.decide_held(args[0], args)
         items = []
         nested = any(source.partitions & {"train", "validation"} for source in args)
         held_out = "validation" if nested else "test"
@@ -1359,7 +1386,13 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
                     group.train_roots.add(part.key)
                 if partition == held_out:
                     self.held_out[part.key] = len(self.groups) - 1
+                if target_only:
+                    self.target_parts.add(part.key)
                 items.append(part)
+        if len(args) == 1 and self.held_findings:
+            items = self.divide_held(args[0], items)
+        if future:
+            items = self.hold_findings(items, future)
         return self.value(items, items=items)
 
     def finish(self):
@@ -1378,6 +1411,7 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
                 self.project.budget = INLINE_BUDGET
                 self.cell = function.cell
                 self.analyze_body(function.node)
+        self.finish_temporal()
         self.diagnostics.update(self.scores.finish())
         repeated, single = [], False
         for group in self.groups:
