@@ -9,6 +9,10 @@ import re
 import tokenize
 import warnings
 
+from .frameworks import (
+    KERAS_FIT_METHODS, KERAS_TRANSFORM_METHODS, PACKAGES, SOURCE_NAMES, Frameworks,
+)
+
 
 PREPROCESSOR_MODULES = {
     "compose", "decomposition", "feature_extraction", "feature_selection", "impute",
@@ -45,7 +49,8 @@ LEGACY_MODULES = {
 FRAME_CALLBACKS = {"apply", "transform", "agg", "aggregate"}
 CV_FUNCTIONS = {"cross_val_score", "cross_validate", "cross_val_predict"}
 CV_SEARCHES = {"sklearn.model_selection.GridSearchCV", "sklearn.model_selection.RandomizedSearchCV"}
-FIT_METHODS = {"fit", "fit_transform", "partial_fit"}
+FIT_METHODS = {"fit", "fit_transform", "partial_fit"} | KERAS_FIT_METHODS
+TRANSFORM_METHODS = {"transform"} | KERAS_TRANSFORM_METHODS
 MODEL_FIT_METHODS = {"fit", "partial_fit", "fit_predict"}
 PREDICT_METHODS = {"predict", "predict_proba", "predict_log_proba", "decision_function"}
 EVALUATION_METHODS = PREDICT_METHODS | {"score"}
@@ -83,7 +88,7 @@ MAX_MODULES = 200
 EXTERNAL_PACKAGES = {
     "catboost", "imblearn", "keras", "lightgbm", "numpy", "pandas", "scipy", "sklearn",
     "tensorflow", "torch", "xgboost",
-}
+} | PACKAGES
 PROJECT_MARKERS = ("pyproject.toml", "setup.py", "setup.cfg", ".git")
 MAX_PARENT_SEARCH = 5
 SUPPRESSION = re.compile(r"#\s*pipeguard:\s*ignore(?:\[([A-Za-z0-9,\s]*)\])?")
@@ -279,7 +284,7 @@ class Project:
         return module
 
 
-class Analyzer(ast.NodeVisitor):
+class Analyzer(Frameworks, ast.NodeVisitor):
     def __init__(self, index_splits=(), *, project=None, path=None):
         self.project = project or Project(index_splits)
         # Imported modules report findings at their own path; the scanned file uses "".
@@ -318,6 +323,7 @@ class Analyzer(ast.NodeVisitor):
         self.deferred: list[Function] = []
         self.mutated: dict[int, Value] = {}
         self.pending_splits: dict[int, Value] = {}
+        self.start_frameworks()
 
     def visit_Module(self, node):
         # Only directly declared module-level functions are eligible; nested
@@ -761,6 +767,8 @@ class Analyzer(ast.NodeVisitor):
             return value
         if isinstance(node, ast.Lambda):
             return self.value()
+        if isinstance(node, ast.Dict):
+            return self.dictionary(node)
         if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
             self.loop_depth += 1
             try:
@@ -825,6 +833,9 @@ class Analyzer(ast.NodeVisitor):
             result = self.value(parts)
             if source is not None:
                 self.pending_splits[result.key] = source
+            return result
+        result = self.framework_call(node, owner, callee, method, qualified, args, keywords)
+        if result is not None:
             return result
 
         package, _, member = qualified.rpartition(".")
@@ -913,7 +924,7 @@ class Analyzer(ast.NodeVisitor):
                 self.fitted_inputs[owner.key] = (source.key, transformed)
                 self.fitted_expressions[owner.key] = self.expression_text(node, "X")
                 return transformed if method == "fit_transform" else owner
-            if method == "transform" and source is not None:
+            if method in TRANSFORM_METHODS and source is not None:
                 fitted = self.fitted_inputs.get(owner.key)
                 if fitted is not None:
                     fit_key, transformed = fitted
@@ -1000,7 +1011,7 @@ class Analyzer(ast.NodeVisitor):
     def expression_text(node, keyword):
         """The source expression of a call's first argument or keyword, for matching."""
         argument = node.args[0] if node.args else next(
-            (kw.value for kw in node.keywords if kw.arg == keyword), None)
+            (kw.value for kw in node.keywords if kw.arg == keyword or kw.arg in SOURCE_NAMES), None)
         return ast.dump(argument) if argument is not None else None
 
     @staticmethod
@@ -1033,7 +1044,7 @@ class Analyzer(ast.NodeVisitor):
 
     def read(self, node, parts):
         path = node.args[0] if node.args else next(
-            (kw.value for kw in node.keywords if kw.arg in {"filepath_or_buffer", "path"}), None
+            (kw.value for kw in node.keywords if kw.arg in {"filepath_or_buffer", "path", "source"}), None
         )
         name = self.path_name(path)
         stem = name.replace("\\", "/").rsplit("/", 1)[-1].split(".")[0].lower()
@@ -1073,6 +1084,8 @@ class Analyzer(ast.NodeVisitor):
 
     def model_identity(self, node, owner):
         """Identify a model by the variable it is reached through, if any."""
+        if owner.key in self.boosters:
+            return owner.key  # returned by xgb.train(...), not reached through xgb
         base = node.func.value
         while isinstance(base, (ast.Attribute, ast.Subscript)):
             base = base.value
@@ -1164,7 +1177,7 @@ class Analyzer(ast.NodeVisitor):
             site = positions[0][0]
             if in_loop:
                 site = next(position for position, depth in positions if depth > 0)
-        group.events.append((site, identity, in_loop))
+        group.events.append((site, self.evaluated_model(group, identity), in_loop))
 
     def fit(self, node, method, source, *, retains_state=False):
         transformed = self.value((source,))
