@@ -290,6 +290,50 @@ class NumpyStatisticTests(unittest.TestCase):
                 self.assertEqual(self.codes(expression), {"PG003"})
 
 
+class RecordStatisticTests(unittest.TestCase):
+    """A statistic of one image, signal or list describes one row of the data built from it."""
+
+    HEAD = ("import cv2\nimport numpy as np\nimport pandas as pd\n"
+            "from sklearn.model_selection import cross_val_score, train_test_split\n"
+            "def features(image):\n    return [np.mean(image), image.std()]\n"
+            "def standardize(column):\n    return (column - column.mean()) / column.std()\n")
+
+    def codes(self, source):
+        return {code for _, code in findings(
+            self.HEAD + textwrap.dedent(source) + "train, test = train_test_split(X)\n")}
+
+    def test_records(self):
+        for source in (
+            "X = np.array([features(cv2.imread(path)) for path in paths])\n",
+            "X = np.array([[np.mean(s), s.max()] for s in signals])\n",
+            "X = np.stack([standardize(image) for image in images])\n",
+            "X = pd.DataFrame({'m': np.mean(row)} for row in df.values)\n",
+            "X = np.zeros((len(paths), 2))\n"
+            "for i, path in enumerate(paths):\n    X[i] = features(cv2.imread(path))\n",
+            "X['m'] = X['scores'].apply(lambda s: np.mean(s))\n",
+        ):
+            with self.subTest(source):
+                self.assertEqual(self.codes(source), set())
+        self.assertEqual(findings(self.HEAD + "X = np.array([features(s) for s in signals])\n"
+                                  "print(cross_val_score(model, X, y))\n"), set())
+
+    def test_columns_frames_and_groups(self):
+        for source in (
+            "X = pd.concat([standardize(X[c]) for c in X.columns], axis=1)\n",
+            "X = X.fillna({c: X[c].median() for c in numeric})\n",
+            "for c in numeric:\n    X[c] = standardize(X[c])\n",
+            "for name, column in X.items():\n    X[name] = column.fillna(column.mean())\n",
+            "X = np.array([standardize(c) for c in X.T]).T\n",
+            "for c in cities:\n    X[c] = X.groupby(c)['y'].transform('mean')\n",
+            "X = pd.concat([f.fillna(f.mean()) for f in frames])\n",
+            "for f in (X, other):\n    X['a'] = f['a'].fillna(f['a'].mean())\n",
+            "X['m'] = X.groupby('city')['price'].apply(lambda s: s / s.mean())\n",
+            "X = X.apply(lambda c: c.fillna(c.mean()))\n",
+        ):
+            with self.subTest(source):
+                self.assertEqual(self.codes(source), {"PG003"})
+
+
 class NotebookTests(unittest.TestCase):
     def test_non_python_notebooks_are_skipped(self):
         notebook = json.dumps({
