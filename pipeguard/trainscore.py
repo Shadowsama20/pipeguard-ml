@@ -77,8 +77,8 @@ HARMLESS = {
 PLOTS = re.compile(r"plot|draw|from_estimator|from_predictions")
 PASS_THROUGH = {"copy", "dict", "enumerate", "items", "list", "reversed", "sorted", "tuple", "values", "zip"}
 SPLITS = {"train", "test", "validation"}
-# The token of literals and grids: rows that come without labels.
-NEW_ROWS = 0
+# The row token of a constant.
+NO_ROWS = 0
 
 
 @dataclass(eq=False)
@@ -119,6 +119,8 @@ class TrainingScores:
         self.tokens = {}
         self.parents = {}  # row token -> the token of the rows it selects from
         self.row_tokens = {}
+        # Row tokens of literals and grids: rows typed in to try a model, without labels.
+        self.typed = {NO_ROWS}
         self.serial = count()
         self.models = []
         self.records = {}  # value key or (base, path) -> Model
@@ -147,7 +149,7 @@ class TrainingScores:
 
     def rows(self, value):
         if value is None:
-            return NEW_ROWS
+            return NO_ROWS
         if value.key not in self.row_tokens:
             self.row_tokens[value.key] = self.token("value", self.root(value.key))
         return self.row_tokens[value.key]
@@ -173,14 +175,21 @@ class TrainingScores:
         return tuple(parts)
 
     def subset(self, rows, *nodes):
-        return NEW_ROWS if rows == NEW_ROWS else self.token("subset", rows, self.detail(*nodes), parent=rows)
+        token = self.token("subset", rows, self.detail(*nodes), parent=rows)
+        if rows in self.typed:
+            self.typed.add(token)
+        return token
+
+    def is_typed(self, node):
+        return self.node_rows(node) in self.typed
 
     def subscript_rows(self, node):
         owner = self.observed.get(node.value)
         index = node.slice
         if owner is not None and owner.qualified == "numpy.c_":
             elements = index.elts if isinstance(index, ast.Tuple) else [index]
-            return next(filter(None, map(self.node_rows, elements)), NEW_ROWS)
+            elements = sorted(elements, key=self.is_typed)  # np.c_[np.ones(n), X]
+            return self.node_rows(elements[0])
         rows = self.node_rows(node.value)
         if isinstance(index, ast.Tuple) and index.elts:
             index = index.elts[0]
@@ -196,7 +205,7 @@ class TrainingScores:
                 return rows
         return self.subset(rows, index)
 
-    def call_rows(self, node, owner, package, name):
+    def call_rows(self, node, owner, package, name, result):
         """The row token of a call's result, or None for rows of its own."""
         first = node.args[0] if node.args else None
         if package or owner is None:
@@ -204,7 +213,9 @@ class TrainingScores:
                 if name == "column_stack" and isinstance(first, (ast.Tuple, ast.List)) and first.elts:
                     first = first.elts[0]
                 return self.node_rows(first)
-            return NEW_ROWS if package == "numpy" and name in {"arange", "linspace"} else None
+            if package == "numpy" and name in {"arange", "linspace", "ones", "zeros"}:
+                self.typed.add(self.rows(result))
+            return None
         rows = self.node_rows(node.func.value)
         if name in TRANSFORMS and first is not None:
             learned = isinstance(first, (ast.Constant, ast.Lambda))  # df.transform("rank")
@@ -225,8 +236,8 @@ class TrainingScores:
 
     def operation_rows(self, node):
         left, right = self.node_rows(node.left), self.node_rows(node.right)
-        if NEW_ROWS in (left, right):
-            return left or right
+        if left in self.typed or right in self.typed:
+            return right if left in self.typed else left
         # train + test joins two lists; X - mean keeps the rows of X.
         return left if left == right or not isinstance(node.op, ast.Add) else None
 
@@ -333,7 +344,7 @@ class TrainingScores:
             record.names |= {name.id for name in ast.walk(node.func.value) if isinstance(name, ast.Name)}
         training = record is not None and self.on_training_rows(record, self.node_rows(features))
         if method in PREDICTS:
-            unlabelled = self.node_rows(features) == NEW_ROWS or (
+            unlabelled = self.is_typed(features) or (
                 "test_file" in source.partitions and not source.partitions & SPLITS)
             kind = "train" if training else "unlabelled" if unlabelled else "other"
             self.predictions[result.key] = Prediction(
@@ -395,7 +406,7 @@ class TrainingScores:
     def hand_scored(self, nodes):
         """Predictions for unlabelled rows met other data, so labels exist after all."""
         parts = [(node, self.predicted(node)) for node in nodes]
-        if any(not keys and self.node_rows(node) != NEW_ROWS for node, keys in parts):
+        if any(not keys and not self.is_typed(node) for node, keys in parts):
             for key in set().union(*(keys for _, keys in parts)):
                 prediction = self.predictions[key]
                 if prediction.model is not None and prediction.kind == "unlabelled":
@@ -408,7 +419,7 @@ class TrainingScores:
             self.hand_scored(sides)
             keys = [self.predicted(side) for side in sides]
             other = sides[bool(keys[0])]
-            if bool(keys[0]) != bool(keys[1]) and self.node_rows(other) != NEW_ROWS:
+            if bool(keys[0]) != bool(keys[1]) and not self.is_typed(other):
                 self.matches[value.key] = keys[0] or keys[1]
 
     # Hooks called by the analyzer
@@ -438,8 +449,9 @@ class TrainingScores:
         elif isinstance(node, (ast.List, ast.Tuple, ast.Set, ast.Dict)):
             children = [*node.keys, *node.values] if isinstance(node, ast.Dict) else node.elts
             values = [self.observed[child] for child in children if child in self.observed]
-            if all(self.rows(child) == NEW_ROWS for child in values):
-                rows = NEW_ROWS
+            # An empty list is usually filled later, with rows that may have labels.
+            if children and all(self.rows(child) in self.typed for child in values):
+                self.typed.add(self.rows(value))
             self.holds[value.key] = {self.root(child.key) for child in values}.union(
                 *(self.holds.get(child.key, ()) for child in values))
         elif isinstance(node, ast.BinOp):
@@ -471,7 +483,7 @@ class TrainingScores:
         if node in self.followed and not self.analyzer.project.exhausted:
             return  # the body was analyzed with these arguments
 
-        rows = self.call_rows(node, owner, package, name)
+        rows = self.call_rows(node, owner, package, name, result)
         if rows is not None:
             self.row_tokens.setdefault(result.key, rows)
         if name[:1].isupper() or name.startswith("make_"):

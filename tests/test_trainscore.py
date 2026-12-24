@@ -333,6 +333,22 @@ class TrainingScoreTests(unittest.TestCase):
             plt.plot(m.intercept_ + grid)
         """, 3)
 
+    def test_lists_filled_later_are_different_rows(self):
+        self.clean("""\
+            train, test = [], []
+            for path in paths:
+                train.append(load(path))
+                test.append(load(path))
+            m = LogisticRegression()
+            m.fit(np.array(train), y)
+            print(accuracy_score(y, m.predict(np.array(test))))
+        """)
+        self.reported("""\
+            points = np.array([[1], [2], [3]])
+            m = LinearRegression().fit(points, [1, 2, 3])
+            print(m.score(points, [1, 2, 3]))
+        """, 3)
+
     def test_models_in_loops(self):
         self.reported("""\
             for m in [LogisticRegression(), RandomForestClassifier()]:
