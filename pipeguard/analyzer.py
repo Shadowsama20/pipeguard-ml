@@ -13,6 +13,7 @@ from .frameworks import (
     KERAS_FIT_METHODS, KERAS_TRANSFORM_METHODS, PACKAGES, SOURCE_NAMES, Frameworks,
 )
 from .temporal import TemporalRules
+from .entities import SPLITTERS, GroupLeakage
 
 
 PREPROCESSOR_MODULES = {
@@ -285,7 +286,7 @@ class Project:
         return module
 
 
-class Analyzer(Frameworks, TemporalRules, ast.NodeVisitor):
+class Analyzer(Frameworks, TemporalRules, GroupLeakage, ast.NodeVisitor):
     def __init__(self, index_splits=(), *, project=None, path=None):
         self.project = project or Project(index_splits)
         # Imported modules report findings at their own path; the scanned file uses "".
@@ -326,6 +327,7 @@ class Analyzer(Frameworks, TemporalRules, ast.NodeVisitor):
         self.pending_splits: dict[int, Value] = {}
         self.start_frameworks()
         self.temporal_setup()
+        self.init_entities()
 
     def visit_Module(self, node):
         # Only directly declared module-level functions are eligible; nested
@@ -750,7 +752,9 @@ class Analyzer(Frameworks, TemporalRules, ast.NodeVisitor):
                 self.project.aliases[result.key] = (self.project.module_values[owner.key], node.attr)
             return self.temporal_attribute(node, result)
         if isinstance(node, ast.Call):
-            return self.temporal_call(node, self.call(node))
+            result = self.call(node)
+            self.note_entities(node, result)
+            return self.temporal_call(node, result)
         if isinstance(node, ast.Dict):
             return self.dictionary(node, self.temporal_dict(node))
         if isinstance(node, ast.Subscript):
@@ -824,6 +828,7 @@ class Analyzer(Frameworks, TemporalRules, ast.NodeVisitor):
                 self.bindings = saved
         self.call_details[node] = (owner, method, qualified, args, keywords)
         parts = [*args, *keywords.values()]
+        self.check_groups(node, owner, method, qualified, args, keywords)
         if qualified == "sklearn.model_selection.train_test_split":
             return self.split(args)
         if qualified in self.index_splits:
@@ -889,8 +894,8 @@ class Analyzer(Frameworks, TemporalRules, ast.NodeVisitor):
         if package.split(".")[0] == "imblearn" and member[:1].isupper():
             return self.value(parts, qualified=qualified)
         if package == "sklearn.model_selection":
-            if qualified in CV_SEARCHES or qualified in HOLDOUT_SPLITTERS:
-                return self.value(qualified=qualified)
+            if qualified in CV_SEARCHES or member in SPLITTERS:
+                return self.splitter(qualified, args, keywords)
             if member in CV_FUNCTIONS:
                 features = args[1] if len(args) > 1 else keywords.get("X")
                 self.check_cross_validation(features)
