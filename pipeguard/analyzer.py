@@ -1006,6 +1006,7 @@ class Analyzer(ManualSplits, ast.NodeVisitor):
             diagnostic = self.location(
                 node, "PG003", f"{statistic} contributes a statistic computed before the split"
             )
+            self.learned_from[diagnostic] = source.lineage
             return self.value((source, *parts), statistics=(diagnostic,))
         return None
 

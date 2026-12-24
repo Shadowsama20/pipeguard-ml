@@ -83,6 +83,8 @@ class ManualSplits:
         # Keys of target encoder fits kept in a part's lineage until it is known
         # whether the encoded column is a feature.
         self.split_targets: set[int] = set()
+        # The lineage each reported statistic was computed on.
+        self.learned_from: dict[object, frozenset] = {}
         self.single_splitters: set[int] = set()
         self.fold_sources: dict[int, object] = {}
         # The splitter and the data of each .split() result, also by its call node.
@@ -301,6 +303,23 @@ class ManualSplits:
         self.split_targets |= keys
         return replace(source, lineage=source.lineage - keys), keys
 
+    def without_training_statistics(self, source):
+        """Undo what statistics of a training part did to the whole data.
+
+        After mean = X[:n].mean(), X - mean still holds every row, and the statistic
+        saw only training rows, so neither makes a later X[:n] nested or leaky.
+        """
+        for group in self.groups:
+            # Parts start a new lineage: both together mean the data before the split.
+            roots = source.lineage & group.train_roots
+            if roots and source.lineage & group.sources:
+                source = replace(
+                    source, partitions=source.partitions - {"train"},
+                    lineage=source.lineage - roots,
+                    statistics=frozenset(found for found in source.statistics
+                                         if not self.learned_from.get(found, frozenset()) & roots))
+        return source
+
     def report_split(self, source):
         """Report what source learned before this split; return its new parts and group."""
         train, held_out = self.split([source]).items
@@ -311,6 +330,7 @@ class ManualSplits:
         plan = self.split_plan.get(self.split_site(node))
         if plan is None or (plan.held_only and "test" not in owner.partitions):
             return None
+        owner = self.without_training_statistics(owner)
         key = (plan.member, plan.role)
         if key not in self.split_parts:
             source, targets = self.without_targets(owner)
@@ -344,7 +364,10 @@ class ManualSplits:
         """X[train_index], where the index array is itself one part of a split."""
         root = self.index_roots.get(index.key, index.key)
         positions = [position for position, group in enumerate(self.groups) if root in group.roots]
-        if not positions or any(owner.lineage & self.groups[p].roots for p in positions):
+        if not positions:
+            return None
+        owner = self.without_training_statistics(owner)
+        if any(owner.lineage & self.groups[position].roots for position in positions):
             return None
         source, targets = self.without_targets(owner)
         nested = bool(owner.partitions & {"train", "validation"})
@@ -595,6 +618,15 @@ def plan_splits(analyzer):
                     numbers.setdefault(member, len(numbers)),
                     numbers.setdefault(("group", group), len(numbers)),
                     roles[candidate.id], (), varying, held_only)
+    # mean = X[:n].mean(); X = X - mean; X[:n]: the same rows, before X was changed.
+    training = {(candidate.base[0], candidate.segment): plan[candidate.site]
+                for candidate in candidates.values()
+                if candidate.site in plan and plan[candidate.site].role == "train"}
+    for candidate in candidates.values():
+        part = training.get((candidate.base[0], candidate.segment))
+        if part is not None and candidate.site not in plan:
+            plan[candidate.site] = replace(
+                part, member=numbers.setdefault(("earlier", candidate.base), len(numbers)))
     held_roles = defaultdict(set)
     for part in plan.values():
         if part.role != "train":
