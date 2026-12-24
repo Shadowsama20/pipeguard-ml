@@ -295,6 +295,9 @@ class HintTests(FixCase):
             "a, b = train_test_split(X.fillna(X.median()))\n": ("X.median()", 'strategy="median"'),
             "Xs = StandardScaler().fit_transform(X)\ncross_val_score(m, Xs, y)\n":
                 ("make_pipeline(StandardScaler(), model)", "X"),
+            # LabelEncoder cannot be a pipeline step.
+            "from sklearn.preprocessing import LabelEncoder\nle = LabelEncoder()\n"
+            "X['a'] = le.fit_transform(X['a'])\ncross_val_score(m, X, y)\n": ("OrdinalEncoder(",),
         }.items():
             with self.subTest(body):
                 (hint,) = self.hints(body)

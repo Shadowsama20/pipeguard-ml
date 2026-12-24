@@ -677,7 +677,8 @@ def fix_file(path, scan, *, write):
         path.write_bytes(result.encode(encoding))
     elif fixed:
         old, new = (LINE.findall(text) for text in (source, result))
-        for line in difflib.unified_diff(old, new, f"a/{path}", f"b/{path}"):
+        before, after = (path, path) if path.is_absolute() else (f"a/{path}", f"b/{path}")
+        for line in difflib.unified_diff(old, new, str(before), str(after)):
             sys.stdout.write(line if line.endswith(("\r", "\n"))
                              else f"{line}\n\\ No newline at end of file\n")
     return fixed
@@ -798,8 +799,11 @@ def statistic_hint(source, _, nodes):
 
 def cross_validation_hint(source, _, nodes):
     name, owner, data = described(source, nodes)
-    if name == "get_dummies":
+    # Neither works as a pipeline step: one is a function, the others only encode targets.
+    if name in {"get_dummies", "LabelBinarizer", "MultiLabelBinarizer"}:
         owner = 'OneHotEncoder(handle_unknown="ignore")'
+    elif name == "LabelEncoder":
+        owner = 'OrdinalEncoder(handle_unknown="use_encoded_value", unknown_value=-1)'
     if not owner:
         return ""
     return (f"cross-validate make_pipeline({owner}, model) and pass it "
