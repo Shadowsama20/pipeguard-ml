@@ -43,6 +43,9 @@ jobs:
       - name: Run cross-file benchmark regression gate
         working-directory: ${{ runner.temp }}
         run: python -I "$GITHUB_WORKSPACE/benchmarks/run.py" --corpus "$GITHUB_WORKSPACE/benchmarks/cases_v3.json" --check
+      - name: Run 0.2 benchmark regression gate
+        working-directory: ${{ runner.temp }}
+        run: python -I "$GITHUB_WORKSPACE/benchmarks/run.py" --corpus "$GITHUB_WORKSPACE/benchmarks/cases_v4.json" --check
 
   integrations:
     name: GitHub Action and pre-commit hook

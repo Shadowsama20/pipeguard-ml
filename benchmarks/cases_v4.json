@@ -1,0 +1,1338 @@
+[
+ {
+  "id": "a01_house_prices_fill_and_bin",
+  "tier": "core",
+  "category": "PG004",
+  "section": "A",
+  "rationale": "Median fill and quantile bins over all rows feed cross_val_score.",
+  "filename": "a01_house_prices_fill_and_bin.py",
+  "source": "import numpy as np\nimport pandas as pd\nfrom sklearn.ensemble import GradientBoostingRegressor\nfrom sklearn.model_selection import cross_val_score\n\ndf = pd.read_csv(\"ames.csv\")\ndf = df.select_dtypes(\"number\")\ndf = df.fillna(df.median(numeric_only=True))\ndf[\"LotBin\"] = pd.qcut(df[\"LotArea\"], 10, labels=False, duplicates=\"drop\")\n\ny = np.log1p(df[\"SalePrice\"])\nX = df.drop(columns=[\"SalePrice\"])\n\ngbr = GradientBoostingRegressor(n_estimators=300, random_state=7)\nrmse = -cross_val_score(gbr, X, y, cv=5, scoring=\"neg_root_mean_squared_error\")\nprint(rmse)\n",
+  "index_splits": [],
+  "expected": [
+   {
+    "cell": 0,
+    "line": 8,
+    "code": "PG004"
+   },
+   {
+    "cell": 0,
+    "line": 9,
+    "code": "PG004"
+   }
+  ]
+ },
+ {
+  "id": "a02_train_means_then_grid",
+  "tier": "core",
+  "category": "PG004",
+  "section": "A",
+  "rationale": "Means of the whole training part fill the rows that GridSearchCV later validates on.",
+  "filename": "a02_train_means_then_grid.py",
+  "source": "import pandas as pd\nfrom sklearn.model_selection import GridSearchCV, train_test_split\nfrom sklearn.svm import SVC\n\ndata = pd.read_csv(\"water_potability.csv\")\nX, y = data.drop(\"Potability\", axis=1), data[\"Potability\"]\nX_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.25, stratify=y, random_state=3)\n\ncol_means = X_train.mean()\nX_train = X_train.fillna(col_means)\nX_test = X_test.fillna(col_means)\n\ngrid = GridSearchCV(SVC(), {\"C\": [0.1, 1, 10], \"gamma\": [\"scale\", 0.01]}, cv=5)\ngrid.fit(X_train, y_train)\nprint(grid.best_params_)\nprint(\"held-out accuracy\", grid.score(X_test, y_test))\n",
+  "index_splits": [],
+  "expected": [
+   {
+    "cell": 0,
+    "line": 9,
+    "code": "PG004"
+   }
+  ]
+ },
+ {
+  "id": "a03_calibration_on_scaled_train",
+  "tier": "core",
+  "category": "PG004",
+  "section": "A",
+  "rationale": "CalibratedClassifierCV with cv=5 runs folds on features scaled over all training rows.",
+  "filename": "a03_calibration_on_scaled_train.py",
+  "source": "import pandas as pd\nfrom sklearn.calibration import CalibratedClassifierCV\nfrom sklearn.metrics import brier_score_loss\nfrom sklearn.model_selection import train_test_split\nfrom sklearn.preprocessing import StandardScaler\nfrom sklearn.svm import LinearSVC\n\nloans = pd.read_csv(\"loans.csv\")\ntarget = loans.pop(\"defaulted\")\nXtr, Xte, ytr, yte = train_test_split(loans, target, random_state=0)\n\nss = StandardScaler()\nXtr_s = ss.fit_transform(Xtr)\nXte_s = ss.transform(Xte)\n\ncalibrated = CalibratedClassifierCV(LinearSVC(), method=\"sigmoid\", cv=5)\ncalibrated.fit(Xtr_s, ytr)\np = calibrated.predict_proba(Xte_s)[:, 1]\nprint(\"brier:\", brier_score_loss(yte, p))\n",
+  "index_splits": [],
+  "expected": [
+   {
+    "cell": 0,
+    "line": 13,
+    "code": "PG004"
+   }
+  ]
+ },
+ {
+  "id": "a04_neighbourhood_mean_feature",
+  "tier": "core",
+  "category": "PG004",
+  "section": "A",
+  "rationale": "A per-neighbourhood mean over all rows is a feature in cross_validate.",
+  "filename": "a04_neighbourhood_mean_feature.py",
+  "source": "import pandas as pd\nfrom sklearn.linear_model import Ridge\nfrom sklearn.model_selection import cross_validate\n\nflats = pd.read_csv(\"flats.csv\")\nflats[\"hood_size\"] = flats.groupby(\"neighbourhood\")[\"sqm\"].transform(\"mean\")\nflats[\"rel_size\"] = flats[\"sqm\"] / flats[\"hood_size\"]\n\nfeature_cols = [\"sqm\", \"rooms\", \"floor\", \"rel_size\"]\nres = cross_validate(\n    Ridge(alpha=2.0),\n    flats[feature_cols],\n    flats[\"rent\"],\n    cv=10,\n    scoring=(\"r2\", \"neg_mean_absolute_error\"),\n)\nprint(pd.DataFrame(res))\n",
+  "index_splits": [],
+  "expected": [
+   {
+    "cell": 0,
+    "line": 6,
+    "code": "PG004"
+   }
+  ]
+ },
+ {
+  "id": "a05_fitted_scaler_reused_after_split",
+  "tier": "core",
+  "category": "PG001",
+  "section": "A",
+  "rationale": "The scaler fitted on all rows is the one that transforms both partitions.",
+  "filename": "a05_fitted_scaler_reused_after_split.py",
+  "source": "import pandas as pd\nfrom sklearn.model_selection import train_test_split\nfrom sklearn.neighbors import KNeighborsClassifier\nfrom sklearn.preprocessing import MinMaxScaler\n\nwine = pd.read_csv(\"wine.csv\")\ny = wine[\"quality\"]\nX = wine.drop(columns=\"quality\")\n\nmms = MinMaxScaler()\nmms.fit(X)\n\nX_tr, X_te, y_tr, y_te = train_test_split(X, y, test_size=0.3, random_state=11)\nX_tr = mms.transform(X_tr)\nX_te = mms.transform(X_te)\n\nknn = KNeighborsClassifier(n_neighbors=7).fit(X_tr, y_tr)\nprint(knn.score(X_te, y_te))\n",
+  "index_splits": [],
+  "expected": [
+   {
+    "cell": 0,
+    "line": 11,
+    "code": "PG001"
+   }
+  ]
+ },
+ {
+  "id": "a06_zscore_helper_module",
+  "tier": "core",
+  "category": "PG004",
+  "section": "A",
+  "rationale": "An imported z-score helper takes mean and std over all rows before cross-validation.",
+  "filename": "evaluate.py",
+  "files": {
+   "evaluate.py": "import pandas as pd\nfrom sklearn.linear_model import LogisticRegression\nfrom sklearn.model_selection import cross_val_score\nfrom prep.scaling import zscore\n\nNUMERIC = [\"age\", \"bmi\", \"glucose\"]\n\nframe = pd.read_csv(\"diabetes.csv\")\nlabels = frame[\"outcome\"]\nfeatures = zscore(frame[NUMERIC + [\"pregnancies\"]], NUMERIC)\nauc = cross_val_score(LogisticRegression(), features, labels, scoring=\"roc_auc\", cv=5)\nprint(auc.round(3))\n",
+   "prep/scaling.py": "\"\"\"Column scaling helpers.\"\"\"\n\n\ndef zscore(frame, columns):\n    out = frame.copy()\n    centre = out[columns].mean()\n    spread = out[columns].std()\n    out[columns] = (out[columns] - centre) / spread\n    return out\n"
+  },
+  "index_splits": [],
+  "expected": [
+   {
+    "cell": 0,
+    "line": 6,
+    "code": "PG004",
+    "file": "prep/scaling.py"
+   },
+   {
+    "cell": 0,
+    "line": 7,
+    "code": "PG004",
+    "file": "prep/scaling.py"
+   }
+  ]
+ },
+ {
+  "id": "a07_numpy_standardise_random_search",
+  "tier": "core",
+  "category": "PG004",
+  "section": "A",
+  "rationale": "Numpy mean and std over all rows feed RandomizedSearchCV.",
+  "filename": "a07_numpy_standardise_random_search.py",
+  "source": "import numpy as np\nfrom scipy.stats import loguniform\nfrom sklearn.model_selection import RandomizedSearchCV\nfrom sklearn.svm import SVR\n\narr = np.loadtxt(\"concrete.txt\", delimiter=\",\")\nX, y = arr[:, :-1], arr[:, -1]\nX = (X - np.mean(X, axis=0)) / np.std(X, axis=0)\n\nspace = {\"C\": loguniform(1e-2, 1e3), \"epsilon\": loguniform(1e-3, 1)}\nsearch = RandomizedSearchCV(SVR(), space, n_iter=40, cv=5, random_state=0)\nsearch.fit(X, y)\nprint(search.best_params_, search.best_score_)\n",
+  "index_splits": [],
+  "expected": [
+   {
+    "cell": 0,
+    "line": 8,
+    "code": "PG004"
+   }
+  ]
+ },
+ {
+  "id": "a08_scaler_refit_on_train",
+  "tier": "core",
+  "category": "clean",
+  "section": "A",
+  "rationale": "The full-data fit is overwritten by a fit on the training rows before any use.",
+  "filename": "a08_scaler_refit_on_train.py",
+  "source": "import pandas as pd\nfrom sklearn.linear_model import LogisticRegression\nfrom sklearn.model_selection import train_test_split\nfrom sklearn.preprocessing import StandardScaler\n\nbank = pd.read_csv(\"bank.csv\")\nX = bank[[\"balance\", \"duration\", \"campaign\"]]\ny = bank[\"subscribed\"]\n\nscaler = StandardScaler()\nscaler.fit(X)\n\nX_train, X_test, y_train, y_test = train_test_split(X, y, random_state=1)\nX_train = scaler.fit_transform(X_train)\nX_test = scaler.transform(X_test)\n\nlogit = LogisticRegression(max_iter=500)\nlogit.fit(X_train, y_train)\nprint(logit.score(X_test, y_test))\n",
+  "index_splits": [],
+  "expected": []
+ },
+ {
+  "id": "a09_unused_scaled_copy",
+  "tier": "core",
+  "category": "clean",
+  "section": "A",
+  "rationale": "A scaled copy of all rows is created and never used.",
+  "filename": "a09_unused_scaled_copy.py",
+  "source": "import pandas as pd\nfrom sklearn.metrics import f1_score\nfrom sklearn.model_selection import train_test_split\nfrom sklearn.preprocessing import RobustScaler\nfrom sklearn.tree import DecisionTreeClassifier\n\nchurn = pd.read_csv(\"telco.csv\")\nX = churn[[\"tenure\", \"monthly_charges\", \"total_charges\"]]\ny = churn[\"churn\"]\n\n# trees do not need this, left over from the SVM experiment\nunused = RobustScaler().fit_transform(X)\n\nXa, Xb, ya, yb = train_test_split(X, y, test_size=0.2, random_state=5)\ntree = DecisionTreeClassifier(max_depth=5)\ntree.fit(Xa, ya)\nprint(\"F1\", f1_score(yb, tree.predict(Xb)))\n",
+  "index_splits": [],
+  "expected": []
+ },
+ {
+  "id": "a10_printed_stats_and_row_mean",
+  "tier": "core",
+  "category": "clean",
+  "section": "A",
+  "rationale": "Column statistics are only printed and the engineered mean is per row.",
+  "filename": "a10_printed_stats_and_row_mean.py",
+  "source": "import pandas as pd\nfrom sklearn.impute import SimpleImputer\nfrom sklearn.linear_model import LogisticRegression\nfrom sklearn.model_selection import cross_val_score\nfrom sklearn.pipeline import make_pipeline\nfrom sklearn.preprocessing import StandardScaler\n\ngrades = pd.read_csv(\"grades.csv\")\nexams = [\"exam_1\", \"exam_2\", \"exam_3\"]\nprint(\"class average\")\nprint(grades[exams].mean())\nprint(\"spread\", grades[\"exam_1\"].std())\n\ngrades[\"exam_avg\"] = grades[exams].mean(axis=1)\nX = grades[exams + [\"exam_avg\", \"absences\"]]\ny = grades[\"passed\"]\n\npipe = make_pipeline(SimpleImputer(strategy=\"median\"), StandardScaler(), LogisticRegression())\nprint(cross_val_score(pipe, X, y, cv=5))\n",
+  "index_splits": [],
+  "expected": []
+ },
+ {
+  "id": "a11_median_split_target",
+  "tier": "core",
+  "category": "clean",
+  "section": "A",
+  "rationale": "The median only turns the price into the class label; price is not a feature.",
+  "filename": "a11_median_split_target.py",
+  "source": "import pandas as pd\nfrom sklearn.ensemble import RandomForestClassifier\nfrom sklearn.model_selection import StratifiedKFold, cross_val_score\n\ncars = pd.read_csv(\"used_cars.csv\")\nX = cars[[\"mileage\", \"year\", \"engine_cc\", \"doors\"]]\nexpensive = (cars[\"price\"] > cars[\"price\"].median()).astype(int)\n\nrf = RandomForestClassifier(n_estimators=200, n_jobs=-1)\nfolds = StratifiedKFold(n_splits=5, shuffle=True, random_state=0)\nacc = cross_val_score(rf, X, expensive, cv=folds)\nprint(\"accuracy: %.3f\" % acc.max())\n",
+  "index_splits": [],
+  "expected": []
+ },
+ {
+  "id": "a12_prefit_calibration",
+  "tier": "core",
+  "category": "clean",
+  "section": "A",
+  "rationale": "cv='prefit' runs no folds, so scaling over the training rows leaks nothing.",
+  "filename": "a12_prefit_calibration.py",
+  "source": "import numpy as np\nfrom sklearn.calibration import CalibratedClassifierCV\nfrom sklearn.ensemble import RandomForestClassifier\nfrom sklearn.metrics import log_loss\nfrom sklearn.model_selection import train_test_split\nfrom sklearn.preprocessing import StandardScaler\n\nX = np.load(\"signals.npy\")\ny = np.load(\"labels.npy\")\nX_train, X_test, y_train, y_test = train_test_split(X, y, random_state=42)\n\nsc = StandardScaler().fit(X_train)\nZ_train, Z_test = sc.transform(X_train), sc.transform(X_test)\n\nforest = RandomForestClassifier(random_state=42)\nforest.fit(Z_train, y_train)\ncal = CalibratedClassifierCV(forest, method=\"isotonic\", cv=\"prefit\")\ncal.fit(Z_train, y_train)\nprint(log_loss(y_test, cal.predict_proba(Z_test)))\n",
+  "index_splits": [],
+  "expected": []
+ },
+ {
+  "id": "a13_medians_only_for_final_fit",
+  "tier": "core",
+  "category": "clean",
+  "section": "A",
+  "rationale": "Training medians are used for the final fit only; the CV call gets raw rows and a pipeline.",
+  "filename": "a13_medians_only_for_final_fit.py",
+  "source": "import pandas as pd\nfrom sklearn.ensemble import ExtraTreesRegressor\nfrom sklearn.impute import SimpleImputer\nfrom sklearn.model_selection import cross_val_score, train_test_split\nfrom sklearn.pipeline import Pipeline\n\nbikes = pd.read_csv(\"bike_rentals.csv\")\nX_train, X_test, y_train, y_test = train_test_split(\n    bikes.drop(columns=[\"rentals\"]), bikes[\"rentals\"], random_state=8\n)\n\npipe = Pipeline([(\"fill\", SimpleImputer(strategy=\"median\")), (\"trees\", ExtraTreesRegressor())])\ncv_r2 = cross_val_score(pipe, X_train, y_train, cv=5)\nprint(\"cv r2\", cv_r2)\n\ntrain_medians = X_train.median()\nfinal = ExtraTreesRegressor(n_estimators=500)\nfinal.fit(X_train.fillna(train_medians), y_train)\nprint(\"holdout r2\", final.score(X_test.fillna(train_medians), y_test))\n",
+  "index_splits": [],
+  "expected": []
+ },
+ {
+  "id": "b01_scaled_then_sliced",
+  "tier": "core",
+  "category": "PG001",
+  "section": "B",
+  "rationale": "The scaler sees all rows before a positional 80/20 cut.",
+  "filename": "b01_scaled_then_sliced.py",
+  "source": "import numpy as np\nfrom sklearn.linear_model import LogisticRegression\nfrom sklearn.preprocessing import StandardScaler\n\nraw = np.genfromtxt(\"banknote.csv\", delimiter=\",\")\nnp.random.seed(0)\nnp.random.shuffle(raw)\nX, y = raw[:, :4], raw[:, 4]\n\nX = StandardScaler().fit_transform(X)\n\nn_train = int(len(X) * 0.8)\nX_train, X_test = X[:n_train], X[n_train:]\ny_train, y_test = y[:n_train], y[n_train:]\n\nclf = LogisticRegression()\nclf.fit(X_train, y_train)\nprint(clf.score(X_test, y_test))\n",
+  "index_splits": [],
+  "expected": [
+   {
+    "cell": 0,
+    "line": 10,
+    "code": "PG001"
+   }
+  ]
+ },
+ {
+  "id": "b02_sample_drop_after_median",
+  "tier": "core",
+  "category": "PG003",
+  "section": "B",
+  "rationale": "The median of all rows fills ages before a sample/drop split.",
+  "filename": "b02_sample_drop_after_median.py",
+  "source": "import pandas as pd\nfrom sklearn.metrics import accuracy_score\nfrom sklearn.naive_bayes import GaussianNB\n\npeople = pd.read_csv(\"titanic_full.csv\")\npeople[\"Sex\"] = people[\"Sex\"].map({\"male\": 0, \"female\": 1})\npeople[\"Age\"] = people[\"Age\"].fillna(people[\"Age\"].median())\n\ncols = [\"Pclass\", \"Sex\", \"Age\", \"Fare\"]\ntrain_part = people.sample(frac=0.75, random_state=99)\nrest = people.drop(train_part.index)\n\nnb = GaussianNB()\nnb.fit(train_part[cols], train_part[\"Survived\"])\nguess = nb.predict(rest[cols])\nprint(accuracy_score(rest[\"Survived\"], guess))\n",
+  "index_splits": [],
+  "expected": [
+   {
+    "cell": 0,
+    "line": 7,
+    "code": "PG003"
+   }
+  ]
+ },
+ {
+  "id": "b03_mask_split_scales_test_alone",
+  "tier": "core",
+  "category": "PG002",
+  "section": "B",
+  "rationale": "The held-out side of a random mask gets its own scaler fit.",
+  "filename": "b03_mask_split_scales_test_alone.py",
+  "source": "import numpy as np\nimport pandas as pd\nfrom sklearn.ensemble import RandomForestRegressor\nfrom sklearn.metrics import mean_absolute_error\nfrom sklearn.preprocessing import StandardScaler\n\ndf = pd.read_csv(\"energy.csv\")\ninputs = [\"area\", \"height\", \"glazing\"]\nmsk = np.random.rand(len(df)) < 0.8\ntrain = df[msk]\ntest = df[~msk]\n\nA = StandardScaler().fit_transform(train[inputs])\nB = StandardScaler().fit_transform(test[inputs])\n\nreg = RandomForestRegressor(n_estimators=100).fit(A, train[\"heating_load\"])\nprint(\"MAE\", mean_absolute_error(test[\"heating_load\"], reg.predict(B)))\n",
+  "index_splits": [],
+  "expected": [
+   {
+    "cell": 0,
+    "line": 14,
+    "code": "PG002"
+   }
+  ]
+ },
+ {
+  "id": "b04_tfidf_then_index_arrays",
+  "tier": "core",
+  "category": "PG001",
+  "section": "B",
+  "rationale": "TF-IDF learns from every document before row indices are split.",
+  "filename": "b04_tfidf_then_index_arrays.py",
+  "source": "import numpy as np\nimport pandas as pd\nfrom sklearn.feature_extraction.text import TfidfVectorizer\nfrom sklearn.metrics import classification_report\nfrom sklearn.model_selection import train_test_split\nfrom sklearn.naive_bayes import MultinomialNB\n\nsms = pd.read_csv(\"sms.csv\")\nlabels = sms[\"is_spam\"].to_numpy()\n\nvec = TfidfVectorizer(min_df=2, stop_words=\"english\")\nM = vec.fit_transform(sms[\"message\"])\n\ntr_idx, te_idx = train_test_split(np.arange(M.shape[0]), test_size=0.2, random_state=4)\nnb = MultinomialNB()\nnb.fit(M[tr_idx], labels[tr_idx])\nprint(classification_report(labels[te_idx], nb.predict(M[te_idx])))\n",
+  "index_splits": [],
+  "expected": [
+   {
+    "cell": 0,
+    "line": 12,
+    "code": "PG001"
+   }
+  ]
+ },
+ {
+  "id": "b05_fold_loop_two_mistakes",
+  "tier": "core",
+  "category": "PG004",
+  "section": "B",
+  "rationale": "Imputation before a fold loop shapes every fold, and each validation fold gets its own scaler fit.",
+  "filename": "b05_fold_loop_two_mistakes.py",
+  "source": "import numpy as np\nfrom sklearn.impute import SimpleImputer\nfrom sklearn.model_selection import KFold\nfrom sklearn.neural_network import MLPClassifier\nfrom sklearn.preprocessing import StandardScaler\n\nX = np.load(\"sensor_X.npy\")\ny = np.load(\"sensor_y.npy\")\nX = SimpleImputer(strategy=\"mean\").fit_transform(X)\n\nfold_scores = []\nkf = KFold(n_splits=5, shuffle=True, random_state=17)\nfor i, (tr, va) in enumerate(kf.split(X)):\n    X_tr = StandardScaler().fit_transform(X[tr])\n    X_va = StandardScaler().fit_transform(X[va])\n    net = MLPClassifier(hidden_layer_sizes=(64,), max_iter=300)\n    net.fit(X_tr, y[tr])\n    fold_scores.append(net.score(X_va, y[va]))\n    print(\"fold\", i, fold_scores[-1])\nprint(\"average\", np.mean(fold_scores))\n",
+  "index_splits": [],
+  "expected": [
+   {
+    "cell": 0,
+    "line": 9,
+    "code": "PG004"
+   },
+   {
+    "cell": 0,
+    "line": 15,
+    "code": "PG002"
+   }
+  ]
+ },
+ {
+  "id": "b06_alpha_picked_on_tail",
+  "tier": "core",
+  "category": "PG006",
+  "section": "B",
+  "rationale": "Several alphas are scored on the same positional held-out tail.",
+  "filename": "b06_alpha_picked_on_tail.py",
+  "source": "from sklearn.datasets import load_diabetes\nfrom sklearn.linear_model import Ridge\n\ndata, target = load_diabetes(return_X_y=True)\nfit_X, hold_X = data[:-100], data[-100:]\nfit_y, hold_y = target[:-100], target[-100:]\n\nbest_alpha, best_r2 = None, -1\nfor alpha in (0.01, 0.1, 1.0, 10.0):\n    ridge = Ridge(alpha=alpha)\n    ridge.fit(fit_X, fit_y)\n    r2 = ridge.score(hold_X, hold_y)\n    if r2 > best_r2:\n        best_alpha, best_r2 = alpha, r2\nprint(best_alpha, best_r2)\n",
+  "index_splits": [],
+  "expected": [
+   {
+    "cell": 0,
+    "line": 12,
+    "code": "PG006"
+   }
+  ]
+ },
+ {
+  "id": "b07_iloc_cut_scaler_on_head",
+  "tier": "core",
+  "category": "clean",
+  "section": "B",
+  "rationale": "The scaler is fitted on the first part of the positional cut only.",
+  "filename": "b07_iloc_cut_scaler_on_head.py",
+  "source": "import pandas as pd\nfrom sklearn.linear_model import Lasso\nfrom sklearn.metrics import r2_score\nfrom sklearn.preprocessing import StandardScaler\n\nhousing = pd.read_csv(\"housing.csv\").sample(frac=1.0, random_state=0)\nX = housing.drop(columns=[\"median_value\"])\ny = housing[\"median_value\"]\n\ncut = 15000\nX_tr, X_te = X.iloc[:cut], X.iloc[cut:]\ny_tr, y_te = y.iloc[:cut], y.iloc[cut:]\n\nscaler = StandardScaler()\nX_tr = scaler.fit_transform(X_tr)\nX_te = scaler.transform(X_te)\n\nlasso = Lasso(alpha=0.1).fit(X_tr, y_tr)\nprint(r2_score(y_te, lasso.predict(X_te)))\n",
+  "index_splits": [],
+  "expected": []
+ },
+ {
+  "id": "b08_slices_only_for_display",
+  "tier": "core",
+  "category": "clean",
+  "section": "B",
+  "rationale": "Slices are printed and plotted, never fitted on or evaluated.",
+  "filename": "b08_slices_only_for_display.py",
+  "source": "import matplotlib.pyplot as plt\nimport pandas as pd\nfrom sklearn.cluster import KMeans\nfrom sklearn.preprocessing import StandardScaler\n\nmall = pd.read_csv(\"mall_customers.csv\")\nprint(mall[:5])\npoints = StandardScaler().fit_transform(mall[[\"income\", \"spending\"]])\n\nfig, (left, right) = plt.subplots(1, 2)\nleft.plot(points[:100])\nright.plot(points[100:])\nplt.show()\n\nkm = KMeans(n_clusters=5, n_init=10, random_state=0)\nmall[\"segment\"] = km.fit_predict(points)\nprint(mall[\"segment\"].value_counts())\n",
+  "index_splits": [],
+  "expected": []
+ },
+ {
+  "id": "b09_sample_drop_train_median",
+  "tier": "core",
+  "category": "clean",
+  "section": "B",
+  "rationale": "The median comes from the sampled training rows and is reused on the rest.",
+  "filename": "b09_sample_drop_train_median.py",
+  "source": "import pandas as pd\nfrom sklearn.ensemble import GradientBoostingClassifier\nfrom sklearn.metrics import roc_auc_score\n\ncredit = pd.read_csv(\"credit.csv\")\ndev = credit.sample(n=8000, random_state=2)\nholdout = credit.drop(dev.index)\n\nincome_mid = dev[\"income\"].median()\ndev = dev.assign(income=dev[\"income\"].fillna(income_mid))\nholdout = holdout.assign(income=holdout[\"income\"].fillna(income_mid))\n\nuse = [\"income\", \"debt_ratio\", \"n_accounts\"]\ngbc = GradientBoostingClassifier()\ngbc.fit(dev[use], dev[\"late\"])\nscores = gbc.predict_proba(holdout[use])[:, 1]\nprint(\"AUC\", roc_auc_score(holdout[\"late\"], scores))\n",
+  "index_splits": [],
+  "expected": []
+ },
+ {
+  "id": "b10_fold_loop_done_right",
+  "tier": "core",
+  "category": "clean",
+  "section": "B",
+  "rationale": "Each fold fits its own scaler on the fold's training rows.",
+  "filename": "b10_fold_loop_done_right.py",
+  "source": "import numpy as np\nimport pandas as pd\nfrom sklearn.model_selection import StratifiedKFold\nfrom sklearn.preprocessing import StandardScaler\nfrom sklearn.svm import SVC\n\nheart = pd.read_csv(\"heart.csv\")\ny = heart.pop(\"disease\").values\nX = heart.values\n\nskf = StratifiedKFold(n_splits=10, shuffle=True, random_state=1)\naccs = []\nfor fold, (train_ix, val_ix) in enumerate(skf.split(X, y), start=1):\n    sc = StandardScaler().fit(X[train_ix])\n    svc = SVC(C=2.0).fit(sc.transform(X[train_ix]), y[train_ix])\n    accs.append(svc.score(sc.transform(X[val_ix]), y[val_ix]))\n    print(f\"fold {fold}: {accs[-1]:.3f}\")\nprint(np.mean(accs), np.std(accs))\n",
+  "index_splits": [],
+  "expected": []
+ },
+ {
+  "id": "b11_index_arrays_scaler_on_train",
+  "tier": "core",
+  "category": "clean",
+  "section": "B",
+  "rationale": "Row indices are split first and the scaler learns from the training indices only.",
+  "filename": "b11_index_arrays_scaler_on_train.py",
+  "source": "import pandas as pd\nfrom sklearn.linear_model import SGDClassifier\nfrom sklearn.model_selection import train_test_split\nfrom sklearn.preprocessing import MinMaxScaler\n\ndf = pd.read_parquet(\"clicks.parquet\")\nX = df[[\"hour\", \"position\", \"dwell\"]].to_numpy()\ny = df[\"clicked\"].to_numpy()\n\nitrain, itest = train_test_split(range(len(df)), test_size=0.1, random_state=0)\nmm = MinMaxScaler()\nmm.fit(X[itrain])\n\nsgd = SGDClassifier(loss=\"log_loss\")\nsgd.fit(mm.transform(X[itrain]), y[itrain])\nprint(\"test acc\", sgd.score(mm.transform(X[itest]), y[itest]))\n",
+  "index_splits": [],
+  "expected": []
+ },
+ {
+  "id": "b12_models_compared_by_folds",
+  "tier": "core",
+  "category": "clean",
+  "section": "B",
+  "rationale": "Two models are compared by their fold scores, which is ordinary cross-validation.",
+  "filename": "b12_models_compared_by_folds.py",
+  "source": "import numpy as np\nfrom sklearn.datasets import load_breast_cancer\nfrom sklearn.linear_model import LogisticRegression\nfrom sklearn.model_selection import StratifiedKFold\nfrom sklearn.neighbors import KNeighborsClassifier\n\nX, y = load_breast_cancer(return_X_y=True)\ncandidates = {\n    \"logreg\": LogisticRegression(max_iter=5000),\n    \"knn\": KNeighborsClassifier(5),\n}\ncv = StratifiedKFold(n_splits=5)\nsummary = {}\nfor name, est in candidates.items():\n    vals = []\n    for a, b in cv.split(X, y):\n        est.fit(X[a], y[a])\n        vals.append(est.score(X[b], y[b]))\n    summary[name] = np.mean(vals)\nprint(summary)\n",
+  "index_splits": [],
+  "expected": []
+ },
+ {
+  "id": "b13_label_codes_before_cut",
+  "tier": "core",
+  "category": "clean",
+  "section": "B",
+  "rationale": "Only the target column is label-encoded before the cut and it is dropped from the features.",
+  "filename": "b13_label_codes_before_cut.py",
+  "source": "import pandas as pd\nfrom sklearn.ensemble import RandomForestClassifier\nfrom sklearn.metrics import accuracy_score\nfrom sklearn.preprocessing import LabelEncoder\n\niris = pd.read_csv(\"iris.csv\").sample(frac=1, random_state=3)\nle = LabelEncoder()\niris[\"species\"] = le.fit_transform(iris[\"species\"])\n\nk = 120\ntrain, test = iris[:k], iris[k:]\nrf = RandomForestClassifier(random_state=3)\nrf.fit(train.drop(columns=[\"species\"]), train[\"species\"])\npred = rf.predict(test.drop(columns=[\"species\"]))\nprint(accuracy_score(test[\"species\"], pred))\n",
+  "index_splits": [],
+  "expected": []
+ },
+ {
+  "id": "c01_trainer_scales_in_method",
+  "tier": "core",
+  "category": "PG001",
+  "section": "C",
+  "rationale": "A method scales self.X before another method splits it.",
+  "filename": "c01_trainer_scales_in_method.py",
+  "source": "import pandas as pd\nfrom sklearn.linear_model import LogisticRegression\nfrom sklearn.model_selection import train_test_split\nfrom sklearn.preprocessing import StandardScaler\n\n\nclass ChurnTrainer:\n    def __init__(self, frame):\n        self.y = frame[\"churn\"]\n        self.X = frame.drop(columns=[\"churn\"])\n        self.model = LogisticRegression(max_iter=1000)\n\n    def preprocess(self):\n        self.scaler = StandardScaler()\n        self.X = self.scaler.fit_transform(self.X)\n\n    def run(self):\n        self.preprocess()\n        X_train, X_test, y_train, y_test = train_test_split(self.X, self.y, random_state=0)\n        self.model.fit(X_train, y_train)\n        return self.model.score(X_test, y_test)\n\n\nif __name__ == \"__main__\":\n    trainer = ChurnTrainer(pd.read_csv(\"churn.csv\"))\n    print(trainer.run())\n",
+  "index_splits": [],
+  "expected": [
+   {
+    "cell": 0,
+    "line": 15,
+    "code": "PG001"
+   }
+  ]
+ },
+ {
+  "id": "c02_loader_cleans_with_median",
+  "tier": "core",
+  "category": "PG003",
+  "section": "C",
+  "rationale": "A cleaning method fills gaps with a full-data median and the cleaned frame is split outside.",
+  "filename": "c02_loader_cleans_with_median.py",
+  "source": "import pandas as pd\nfrom sklearn.model_selection import train_test_split\nfrom sklearn.tree import DecisionTreeRegressor\n\n\nclass RentData:\n    def __init__(self, path):\n        self.frame = pd.read_csv(path)\n\n    def clean(self):\n        self.frame = self.frame.dropna(subset=[\"rent\"])\n        self.frame[\"sqm\"] = self.frame[\"sqm\"].fillna(self.frame[\"sqm\"].median())\n        return self.frame\n\n\nsource = RentData(\"rent.csv\")\ntable = source.clean()\ntrain, test = train_test_split(table, test_size=0.2, random_state=0)\ntree = DecisionTreeRegressor(max_depth=6)\ntree.fit(train[[\"sqm\", \"rooms\"]], train[\"rent\"])\nprint(tree.score(test[[\"sqm\", \"rooms\"]], test[\"rent\"]))\n",
+  "index_splits": [],
+  "expected": [
+   {
+    "cell": 0,
+    "line": 12,
+    "code": "PG003"
+   }
+  ]
+ },
+ {
+  "id": "c03_own_standardizer_on_all_rows",
+  "tier": "core",
+  "category": "PG003",
+  "section": "C",
+  "rationale": "A project transformer that stores mean and std is fitted before the split.",
+  "filename": "c03_own_standardizer_on_all_rows.py",
+  "source": "import numpy as np\nfrom sklearn.linear_model import Perceptron\nfrom sklearn.model_selection import train_test_split\n\n\nclass Standardizer:\n    def __init__(self):\n        self.mu = None\n        self.sigma = None\n\n    def fit(self, data):\n        self.mu = data.mean(axis=0)\n        self.sigma = data.std(axis=0)\n        return self\n\n    def transform(self, data):\n        return (data - self.mu) / self.sigma\n\n\nX = np.load(\"gestures.npy\")\ny = np.load(\"gesture_labels.npy\")\nnorm = Standardizer()\nnorm.fit(X)\nX = norm.transform(X)\nX_tr, X_te, y_tr, y_te = train_test_split(X, y, test_size=0.3)\np = Perceptron().fit(X_tr, y_tr)\nprint(p.score(X_te, y_te))\n",
+  "index_splits": [],
+  "expected": [
+   {
+    "cell": 0,
+    "line": 12,
+    "code": "PG003"
+   },
+   {
+    "cell": 0,
+    "line": 13,
+    "code": "PG003"
+   }
+  ]
+ },
+ {
+  "id": "c04_feature_builder_module",
+  "tier": "core",
+  "category": "PG001",
+  "section": "C",
+  "rationale": "An imported builder class fits a scaler on all rows before train.py splits.",
+  "filename": "train.py",
+  "files": {
+   "train.py": "import pandas as pd\nfrom sklearn.ensemble import HistGradientBoostingClassifier\nfrom sklearn.model_selection import train_test_split\nfrom fraud.features import FeatureBuilder\n\ntx = pd.read_csv(\"transactions.csv\")\nbuilder = FeatureBuilder([\"amount\", \"balance\"])\nX = builder.build(tx)\nX_train, X_test, y_train, y_test = train_test_split(X, tx[\"fraud\"], stratify=tx[\"fraud\"])\n\nclf = HistGradientBoostingClassifier().fit(X_train, y_train)\nprint(clf.score(X_test, y_test))\n",
+   "fraud/features.py": "import numpy as np\nfrom sklearn.preprocessing import RobustScaler\n\n\nclass FeatureBuilder:\n    def __init__(self, columns):\n        self.columns = columns\n        self.scaler = RobustScaler()\n\n    def _log(self, block):\n        return np.log1p(block.clip(lower=0))\n\n    def build(self, frame):\n        block = self._log(frame[self.columns])\n        return self.scaler.fit_transform(block)\n",
+   "fraud/__init__.py": "\"\"\"Fraud model package.\"\"\"\n"
+  },
+  "index_splits": [],
+  "expected": [
+   {
+    "cell": 0,
+    "line": 15,
+    "code": "PG001",
+    "file": "fraud/features.py"
+   }
+  ]
+ },
+ {
+  "id": "c05_inherited_scaling_step",
+  "tier": "core",
+  "category": "PG001",
+  "section": "C",
+  "rationale": "The child class calls a scaling method inherited from its base before splitting.",
+  "filename": "c05_inherited_scaling_step.py",
+  "source": "import pandas as pd\nfrom sklearn.model_selection import train_test_split\nfrom sklearn.preprocessing import MinMaxScaler\nfrom sklearn.svm import SVC\n\n\nclass BaseExperiment:\n    def __init__(self, X, y):\n        self.X = X\n        self.y = y\n\n    def rescale(self):\n        mm = MinMaxScaler(feature_range=(-1, 1))\n        self.X = mm.fit_transform(self.X)\n\n\nclass SvmExperiment(BaseExperiment):\n    def execute(self):\n        self.rescale()\n        a, b, ya, yb = train_test_split(self.X, self.y, test_size=0.25, random_state=6)\n        svm = SVC(kernel=\"rbf\").fit(a, ya)\n        print(\"svm accuracy\", svm.score(b, yb))\n\n\nseeds = pd.read_csv(\"seeds.csv\")\nSvmExperiment(seeds.drop(columns=\"variety\"), seeds[\"variety\"]).execute()\n",
+  "index_splits": [],
+  "expected": [
+   {
+    "cell": 0,
+    "line": 14,
+    "code": "PG001"
+   }
+  ]
+ },
+ {
+  "id": "c06_class_imputes_before_cv",
+  "tier": "core",
+  "category": "PG004",
+  "section": "C",
+  "rationale": "State imputed in prepare() reaches cross_val_score in evaluate().",
+  "filename": "c06_class_imputes_before_cv.py",
+  "source": "import pandas as pd\nfrom sklearn.ensemble import RandomForestClassifier\nfrom sklearn.impute import SimpleImputer\nfrom sklearn.model_selection import cross_val_score\n\n\nclass Experiment:\n    def __init__(self, n_trees=200):\n        self.model = RandomForestClassifier(n_estimators=n_trees)\n        self.X = None\n        self.y = None\n\n    def prepare(self, df, label):\n        self.y = df[label]\n        self.X = SimpleImputer(strategy=\"most_frequent\").fit_transform(df.drop(columns=[label]))\n\n    def evaluate(self, folds=5):\n        return cross_val_score(self.model, self.X, self.y, cv=folds)\n\n\nexp = Experiment()\nexp.prepare(pd.read_csv(\"mushrooms_numeric.csv\"), \"poisonous\")\nfor s in exp.evaluate():\n    print(round(s, 4))\n",
+  "index_splits": [],
+  "expected": [
+   {
+    "cell": 0,
+    "line": 15,
+    "code": "PG004"
+   }
+  ]
+ },
+ {
+  "id": "c07_refit_scaler_on_test_part",
+  "tier": "core",
+  "category": "PG002",
+  "section": "C",
+  "rationale": "The test part stored on self is passed to fit_transform instead of transform.",
+  "filename": "c07_refit_scaler_on_test_part.py",
+  "source": "import pandas as pd\nfrom sklearn.linear_model import LinearRegression\nfrom sklearn.metrics import mean_squared_error\nfrom sklearn.model_selection import train_test_split\nfrom sklearn.preprocessing import StandardScaler\n\n\nclass PricePipeline:\n    def __init__(self, df):\n        features = df[[\"carat\", \"depth\", \"table\"]]\n        self.X_train, self.X_test, self.y_train, self.y_test = train_test_split(features, df[\"price\"])\n        self.scaler = StandardScaler()\n\n    def scale(self):\n        self.X_train = self.scaler.fit_transform(self.X_train)\n        self.X_test = self.scaler.fit_transform(self.X_test)\n\n    def report(self):\n        ols = LinearRegression().fit(self.X_train, self.y_train)\n        print(mean_squared_error(self.y_test, ols.predict(self.X_test)))\n\n\np = PricePipeline(pd.read_csv(\"diamonds.csv\"))\np.scale()\np.report()\n",
+  "index_splits": [],
+  "expected": [
+   {
+    "cell": 0,
+    "line": 16,
+    "code": "PG002"
+   }
+  ]
+ },
+ {
+  "id": "c08_split_in_init_then_scale",
+  "tier": "core",
+  "category": "clean",
+  "section": "C",
+  "rationale": "The split happens in __init__ and the scaler learns from the training part only.",
+  "filename": "c08_split_in_init_then_scale.py",
+  "source": "import pandas as pd\nfrom sklearn.model_selection import train_test_split\nfrom sklearn.neighbors import KNeighborsRegressor\nfrom sklearn.preprocessing import StandardScaler\n\n\nclass YieldModel:\n    def __init__(self, table, target=\"yield\"):\n        X = table.drop(columns=[target])\n        self.X_train, self.X_test, self.y_train, self.y_test = train_test_split(X, table[target], random_state=0)\n        self.scaler = StandardScaler()\n\n    def prepare(self):\n        self.X_train = self.scaler.fit_transform(self.X_train)\n        self.X_test = self.scaler.transform(self.X_test)\n        return self\n\n    def fit(self):\n        self.knn = KNeighborsRegressor(n_neighbors=4)\n        self.knn.fit(self.X_train, self.y_train)\n        return self\n\n    def score(self):\n        return self.knn.score(self.X_test, self.y_test)\n\n\nym = YieldModel(pd.read_csv(\"crop_yield.csv\"))\nym.prepare()\nym.fit()\nprint(ym.score())\n",
+  "index_splits": [],
+  "expected": []
+ },
+ {
+  "id": "c09_own_imputer_module_train_only",
+  "tier": "core",
+  "category": "clean",
+  "section": "C",
+  "rationale": "An imported project imputer learns its means from the training part only.",
+  "filename": "main.py",
+  "files": {
+   "main.py": "import pandas as pd\nfrom sklearn.linear_model import LogisticRegression\nfrom sklearn.model_selection import train_test_split\nfrom transformers_local import ColumnMeanImputer\n\npatients = pd.read_csv(\"clinic.csv\")\ny = patients[\"positive\"]\nX = patients[[\"age\", \"crp\", \"wbc\"]]\nX_train, X_test, y_train, y_test = train_test_split(X, y, random_state=12)\n\nimp = ColumnMeanImputer()\nimp.fit(X_train)\nX_train = imp.transform(X_train)\nX_test = imp.transform(X_test)\n\nlr = LogisticRegression()\nlr.fit(X_train, y_train)\nprint(\"accuracy:\", lr.score(X_test, y_test))\n",
+   "transformers_local.py": "class ColumnMeanImputer:\n    \"\"\"Fill gaps with the column means seen during fit.\"\"\"\n\n    def __init__(self):\n        self.means_ = None\n\n    def fit(self, frame):\n        self.means_ = frame.mean()\n        return self\n\n    def transform(self, frame):\n        return frame.fillna(self.means_)\n"
+  },
+  "index_splits": [],
+  "expected": []
+ },
+ {
+  "id": "c10_stateless_log_transformer",
+  "tier": "core",
+  "category": "clean",
+  "section": "C",
+  "rationale": "A project transformer whose fit learns nothing is applied before the split.",
+  "filename": "c10_stateless_log_transformer.py",
+  "source": "import numpy as np\nimport pandas as pd\nfrom sklearn.ensemble import RandomForestRegressor\nfrom sklearn.model_selection import train_test_split\n\n\nclass LogColumns:\n    def __init__(self, columns):\n        self.columns = columns\n\n    def fit(self, X, y=None):\n        return self\n\n    def transform(self, X):\n        X = X.copy()\n        for c in self.columns:\n            X[c] = np.log1p(X[c])\n        return X\n\n    def fit_transform(self, X, y=None):\n        return self.fit(X, y).transform(X)\n\n\ntaxi = pd.read_csv(\"taxi.csv\")\nX = LogColumns([\"distance_km\", \"passengers\"]).fit_transform(taxi[[\"distance_km\", \"passengers\", \"hour\"]])\nX_train, X_test, y_train, y_test = train_test_split(X, taxi[\"fare\"], random_state=0)\nrfr = RandomForestRegressor().fit(X_train, y_train)\nprint(rfr.score(X_test, y_test))\n",
+  "index_splits": [],
+  "expected": []
+ },
+ {
+  "id": "c11_scaling_switched_off",
+  "tier": "core",
+  "category": "clean",
+  "section": "C",
+  "rationale": "The method's scaling branch is disabled by the literal argument at the call.",
+  "filename": "c11_scaling_switched_off.py",
+  "source": "import pandas as pd\nfrom sklearn.model_selection import train_test_split\nfrom sklearn.preprocessing import StandardScaler\nfrom sklearn.tree import DecisionTreeClassifier\n\n\nclass Dataset:\n    def __init__(self, df, label):\n        self.df = df\n        self.label = label\n\n    def features(self, scale=True):\n        X = self.df.drop(columns=[self.label])\n        if scale:\n            X = StandardScaler().fit_transform(X)\n        return X\n\n\nds = Dataset(pd.read_csv(\"beans.csv\"), \"variety\")\nX = ds.features(scale=False)\nX_tr, X_te, y_tr, y_te = train_test_split(X, ds.df[\"variety\"], random_state=0)\ndt = DecisionTreeClassifier(min_samples_leaf=20)\ndt.fit(X_tr, y_tr)\nprint(dt.score(X_te, y_te))\n",
+  "index_splits": [],
+  "expected": []
+ },
+ {
+  "id": "c12_child_overrides_prepare",
+  "tier": "core",
+  "category": "clean",
+  "section": "C",
+  "rationale": "The child replaces the base's full-data scaling with a stateless step.",
+  "filename": "c12_child_overrides_prepare.py",
+  "source": "import numpy as np\nimport pandas as pd\nfrom sklearn.ensemble import ExtraTreesClassifier\nfrom sklearn.model_selection import train_test_split\nfrom sklearn.preprocessing import StandardScaler\n\n\nclass Preparer:\n    def prepare(self, X):\n        return StandardScaler().fit_transform(X)\n\n\nclass TreeModel(Preparer):\n    def __init__(self, seed):\n        self.seed = seed\n\n    def prepare(self, X):\n        # trees are scale free, only tame the long tail\n        return np.sqrt(X)\n\n    def run(self, X, y):\n        X = self.prepare(X)\n        X1, X2, y1, y2 = train_test_split(X, y, random_state=self.seed)\n        etc = ExtraTreesClassifier(random_state=self.seed)\n        etc.fit(X1, y1)\n        return etc.score(X2, y2)\n\n\ndigits = pd.read_csv(\"digits.csv\")\nprint(TreeModel(seed=1).run(digits.drop(columns=[\"digit\"]), digits[\"digit\"]))\n",
+  "index_splits": [],
+  "expected": []
+ },
+ {
+  "id": "c13_class_pipeline_many_metrics",
+  "tier": "core",
+  "category": "clean",
+  "section": "C",
+  "rationale": "Folds and the final fit use a pipeline, and one model gets several metrics on one test set.",
+  "filename": "c13_class_pipeline_many_metrics.py",
+  "source": "import pandas as pd\nfrom sklearn.linear_model import LogisticRegression\nfrom sklearn.metrics import accuracy_score, precision_score, recall_score\nfrom sklearn.model_selection import cross_val_score, train_test_split\nfrom sklearn.pipeline import Pipeline\nfrom sklearn.preprocessing import StandardScaler\n\n\nclass AttritionStudy:\n    def __init__(self, df):\n        X, y = df.drop(columns=[\"left\"]), df[\"left\"]\n        self.X_train, self.X_test, self.y_train, self.y_test = train_test_split(X, y, stratify=y)\n        self.pipe = Pipeline([(\"sc\", StandardScaler()), (\"lr\", LogisticRegression())])\n\n    def validate(self):\n        print(cross_val_score(self.pipe, self.X_train, self.y_train, cv=5))\n\n    def final_report(self):\n        self.pipe.fit(self.X_train, self.y_train)\n        pred = self.pipe.predict(self.X_test)\n        print(\"acc\", accuracy_score(self.y_test, pred))\n        print(\"prec\", precision_score(self.y_test, pred))\n        print(\"rec\", recall_score(self.y_test, pred))\n\n\nstudy = AttritionStudy(pd.read_csv(\"hr.csv\"))\nstudy.validate()\nstudy.final_report()\n",
+  "index_splits": [],
+  "expected": []
+ },
+ {
+  "id": "d01_metrics_on_fitted_rows",
+  "tier": "core",
+  "category": "PG007",
+  "section": "D",
+  "rationale": "The only metrics come from predictions on the rows used for fitting.",
+  "filename": "d01_metrics_on_fitted_rows.py",
+  "source": "import pandas as pd\nfrom sklearn.metrics import accuracy_score, confusion_matrix\nfrom sklearn.preprocessing import StandardScaler\nfrom sklearn.svm import SVC\n\nglass = pd.read_csv(\"glass.csv\")\ny = glass[\"type\"]\nX = StandardScaler().fit_transform(glass.drop(columns=[\"type\"]))\n\nsvm = SVC(C=10, gamma=0.1)\nsvm.fit(X, y)\ny_hat = svm.predict(X)\nprint(\"Accuracy:\", accuracy_score(y, y_hat))\nprint(confusion_matrix(y, y_hat))\n",
+  "index_splits": [],
+  "expected": [
+   {
+    "cell": 0,
+    "line": 13,
+    "code": "PG007"
+   }
+  ]
+ },
+ {
+  "id": "d02_kaggle_train_accuracy",
+  "tier": "core",
+  "category": "PG007",
+  "section": "D",
+  "rationale": "The reported accuracy is on train.csv; test.csv only gets predictions.",
+  "filename": "d02_kaggle_train_accuracy.py",
+  "source": "import pandas as pd\nfrom sklearn.ensemble import RandomForestClassifier\n\ntrain_df = pd.read_csv(\"input/train.csv\")\ntest_df = pd.read_csv(\"input/test.csv\")\nsex = {\"male\": 0, \"female\": 1}\ntrain_df[\"Sex\"] = train_df[\"Sex\"].map(sex)\ntest_df[\"Sex\"] = test_df[\"Sex\"].map(sex)\n\npredictors = [\"Pclass\", \"Sex\", \"SibSp\", \"Parch\"]\nX_train, Y_train = train_df[predictors], train_df[\"Survived\"]\n\nrandom_forest = RandomForestClassifier(n_estimators=100)\nrandom_forest.fit(X_train, Y_train)\nY_pred = random_forest.predict(test_df[predictors])\nacc_random_forest = round(random_forest.score(X_train, Y_train) * 100, 2)\nprint(acc_random_forest)\n\nsubmission = pd.DataFrame({\"PassengerId\": test_df[\"PassengerId\"], \"Survived\": Y_pred})\nsubmission.to_csv(\"submission.csv\", index=False)\n",
+  "index_splits": [],
+  "expected": [
+   {
+    "cell": 0,
+    "line": 16,
+    "code": "PG007"
+   }
+  ]
+ },
+ {
+  "id": "d03_second_model_only_train_score",
+  "tier": "core",
+  "category": "PG007",
+  "section": "D",
+  "rationale": "The logistic model has a test score but the tree is scored on its training rows only.",
+  "filename": "d03_second_model_only_train_score.py",
+  "source": "from sklearn.datasets import load_wine\nfrom sklearn.linear_model import LogisticRegression\nfrom sklearn.model_selection import train_test_split\nfrom sklearn.tree import DecisionTreeClassifier\n\nX, y = load_wine(return_X_y=True)\nX_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.3, random_state=0)\n\nlogreg = LogisticRegression(max_iter=10000)\nlogreg.fit(X_train, y_train)\nprint(\"logreg\", logreg.score(X_test, y_test))\n\ndtree = DecisionTreeClassifier()\ndtree.fit(X_train, y_train)\nprint(\"tree\", dtree.score(X_train, y_train))\n",
+  "index_splits": [],
+  "expected": [
+   {
+    "cell": 0,
+    "line": 15,
+    "code": "PG007"
+   }
+  ]
+ },
+ {
+  "id": "d04_rmse_on_all_rows",
+  "tier": "core",
+  "category": "PG007",
+  "section": "D",
+  "rationale": "The RMSE is computed on the rows the regression was fitted to.",
+  "filename": "d04_rmse_on_all_rows.py",
+  "source": "import numpy as np\nimport pandas as pd\nfrom sklearn.linear_model import LinearRegression\nfrom sklearn.metrics import mean_squared_error\n\nadv = pd.read_csv(\"advertising.csv\")\nfeatures = adv[[\"TV\", \"Radio\", \"Newspaper\"]]\nsales = adv[\"Sales\"]\n\nlin = LinearRegression()\nlin.fit(features, sales)\nfor name, coef in zip(features.columns, lin.coef_):\n    print(name, coef)\n\nrmse = np.sqrt(mean_squared_error(sales, lin.predict(features)))\nprint(\"RMSE = %.2f\" % rmse)\n",
+  "index_splits": [],
+  "expected": [
+   {
+    "cell": 0,
+    "line": 15,
+    "code": "PG007"
+   }
+  ]
+ },
+ {
+  "id": "d05_script_main_scores_fit_rows",
+  "tier": "core",
+  "category": "PG007",
+  "section": "D",
+  "rationale": "Inside main(), the pipeline is scored on the same rows it was fitted on.",
+  "filename": "d05_script_main_scores_fit_rows.py",
+  "source": "import argparse\n\nimport joblib\nimport pandas as pd\nfrom sklearn.linear_model import LogisticRegression\nfrom sklearn.pipeline import make_pipeline\nfrom sklearn.preprocessing import StandardScaler\n\n\ndef main():\n    parser = argparse.ArgumentParser()\n    parser.add_argument(\"--data\", default=\"default_risk.csv\")\n    parser.add_argument(\"--out\", default=\"model.joblib\")\n    args = parser.parse_args()\n\n    df = pd.read_csv(args.data)\n    X = df.drop(columns=[\"default\"])\n    y = df[\"default\"]\n    model = make_pipeline(StandardScaler(), LogisticRegression())\n    model.fit(X, y)\n    print(\"accuracy\", model.score(X, y))\n    joblib.dump(model, args.out)\n\n\nif __name__ == \"__main__\":\n    main()\n",
+  "index_splits": [],
+  "expected": [
+   {
+    "cell": 0,
+    "line": 21,
+    "code": "PG007"
+   }
+  ]
+ },
+ {
+  "id": "d06_loop_scores_on_fit_rows",
+  "tier": "core",
+  "category": "PG007",
+  "section": "D",
+  "rationale": "Every classifier in the loop is scored on its own training rows and nowhere else.",
+  "filename": "d06_loop_scores_on_fit_rows.py",
+  "source": "import pandas as pd\nfrom sklearn.ensemble import AdaBoostClassifier\nfrom sklearn.naive_bayes import GaussianNB\nfrom sklearn.tree import DecisionTreeClassifier\n\ndf = pd.read_csv(\"parkinsons.csv\")\ny = df[\"status\"]\nX = df.drop(columns=[\"name\", \"status\"])\n\nresults = {}\nfor label, clf in [\n    (\"nb\", GaussianNB()),\n    (\"tree\", DecisionTreeClassifier(max_depth=4)),\n    (\"ada\", AdaBoostClassifier()),\n]:\n    clf.fit(X, y)\n    results[label] = clf.score(X, y)\nprint(pd.Series(results).sort_values())\n",
+  "index_splits": [],
+  "expected": [
+   {
+    "cell": 0,
+    "line": 17,
+    "code": "PG007"
+   }
+  ]
+ },
+ {
+  "id": "d07_train_and_test_side_by_side",
+  "tier": "core",
+  "category": "clean",
+  "section": "D",
+  "rationale": "The training score is printed next to the held-out score to show overfitting.",
+  "filename": "d07_train_and_test_side_by_side.py",
+  "source": "import pandas as pd\nfrom sklearn.model_selection import train_test_split\nfrom sklearn.tree import DecisionTreeRegressor\n\nabalone = pd.read_csv(\"abalone.csv\")\nX = abalone[[\"length\", \"diameter\", \"height\", \"weight\"]]\ny = abalone[\"rings\"]\nX_tr, X_te, y_tr, y_te = train_test_split(X, y, random_state=21)\n\nreg = DecisionTreeRegressor(max_depth=8, random_state=21)\nreg.fit(X_tr, y_tr)\nprint(\"train R2:\", reg.score(X_tr, y_tr))\nprint(\"test R2: \", reg.score(X_te, y_te))\n",
+  "index_splits": [],
+  "expected": []
+ },
+ {
+  "id": "d08_clustering_scores",
+  "tier": "core",
+  "category": "clean",
+  "section": "D",
+  "rationale": "Clustering and mixture models have no labels and are scored on the data they describe.",
+  "filename": "d08_clustering_scores.py",
+  "source": "import pandas as pd\nfrom sklearn.cluster import KMeans\nfrom sklearn.metrics import silhouette_score\nfrom sklearn.mixture import GaussianMixture\nfrom sklearn.preprocessing import StandardScaler\n\nrfm = pd.read_csv(\"rfm.csv\")\nZ = StandardScaler().fit_transform(rfm[[\"recency\", \"frequency\", \"monetary\"]])\n\nfor k in range(2, 8):\n    km = KMeans(n_clusters=k, n_init=10).fit(Z)\n    print(k, km.inertia_, silhouette_score(Z, km.predict(Z)))\n\ngmm = GaussianMixture(n_components=4, random_state=0)\ngmm.fit(Z)\nprint(\"mean log-likelihood\", gmm.score(Z))\n",
+  "index_splits": [],
+  "expected": []
+ },
+ {
+  "id": "d09_out_of_fold_report",
+  "tier": "core",
+  "category": "clean",
+  "section": "D",
+  "rationale": "The metrics use out-of-fold predictions; the later full fit is only saved.",
+  "filename": "d09_out_of_fold_report.py",
+  "source": "import joblib\nimport pandas as pd\nfrom sklearn.ensemble import RandomForestClassifier\nfrom sklearn.metrics import accuracy_score, classification_report\nfrom sklearn.model_selection import cross_val_predict\n\ndata = pd.read_csv(\"dry_beans.csv\")\ny = data[\"Class\"]\nX = data.drop(columns=[\"Class\"])\n\nrf = RandomForestClassifier(n_estimators=300, random_state=0)\noof = cross_val_predict(rf, X, y, cv=5)\nprint(accuracy_score(y, oof))\nprint(classification_report(y, oof))\n\nrf.fit(X, y)\njoblib.dump(rf, \"beans_rf.joblib\")\n",
+  "index_splits": [],
+  "expected": []
+ },
+ {
+  "id": "d10_refit_on_everything_for_release",
+  "tier": "core",
+  "category": "clean",
+  "section": "D",
+  "rationale": "After the held-out score the model is refitted on all rows and writes unscored predictions.",
+  "filename": "d10_refit_on_everything_for_release.py",
+  "source": "import pandas as pd\nfrom sklearn.ensemble import GradientBoostingRegressor\nfrom sklearn.metrics import mean_absolute_error\nfrom sklearn.model_selection import train_test_split\n\npower = pd.read_csv(\"power_plant.csv\")\nX, y = power[[\"AT\", \"V\", \"AP\", \"RH\"]], power[\"PE\"]\nX_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=0)\n\ngbm = GradientBoostingRegressor()\ngbm.fit(X_train, y_train)\nprint(\"MAE\", mean_absolute_error(y_test, gbm.predict(X_test)))\n\n# release model\ngbm.fit(X, y)\npower[\"fitted\"] = gbm.predict(X)\npower.to_csv(\"power_with_fit.csv\", index=False)\n",
+  "index_splits": [],
+  "expected": []
+ },
+ {
+  "id": "d11_trend_line_plot",
+  "tier": "core",
+  "category": "clean",
+  "section": "D",
+  "rationale": "Predictions on the fitted rows are only drawn as a trend line.",
+  "filename": "d11_trend_line_plot.py",
+  "source": "import matplotlib.pyplot as plt\nimport numpy as np\nimport pandas as pd\nfrom sklearn.linear_model import LinearRegression\n\nco2 = pd.read_csv(\"co2.csv\")\nt = np.arange(len(co2)).reshape(-1, 1)\nppm = co2[\"ppm\"].values\n\nline = LinearRegression()\nline.fit(t, ppm)\ntrend = line.predict(t)\n\nplt.plot(t, ppm, \".\", alpha=0.4)\nplt.plot(t, trend, \"r-\", label=f\"slope {line.coef_[0]:.3f}\")\nplt.legend()\nplt.savefig(\"trend.png\")\n",
+  "index_splits": [],
+  "expected": []
+ },
+ {
+  "id": "d12_cv_score_plus_fit_score",
+  "tier": "core",
+  "category": "clean",
+  "section": "D",
+  "rationale": "The model has a cross-validated score as well as its score on the fitted rows.",
+  "filename": "d12_cv_score_plus_fit_score.py",
+  "source": "import pandas as pd\nfrom sklearn.ensemble import RandomForestRegressor\nfrom sklearn.model_selection import cross_val_score\n\nforest_fires = pd.read_csv(\"forestfires.csv\")\ny = forest_fires[\"area\"]\nX = forest_fires[[\"FFMC\", \"DMC\", \"DC\", \"ISI\", \"temp\", \"RH\", \"wind\"]]\n\nmodel = RandomForestRegressor(n_estimators=150, random_state=0)\ncv_scores = cross_val_score(model, X, y, cv=5, scoring=\"r2\")\nprint(\"cv:\", cv_scores)\n\nmodel.fit(X, y)\nprint(\"in-sample:\", model.score(X, y))\n",
+  "index_splits": [],
+  "expected": []
+ },
+ {
+  "id": "d13_depth_curve_on_validation",
+  "tier": "core",
+  "category": "clean",
+  "section": "D",
+  "rationale": "Depth is chosen on a validation part, with training scores alongside, then one test score.",
+  "filename": "d13_depth_curve_on_validation.py",
+  "source": "from sklearn.datasets import load_digits\nfrom sklearn.model_selection import train_test_split\nfrom sklearn.tree import DecisionTreeClassifier\n\nX, y = load_digits(return_X_y=True)\nX_dev, X_test, y_dev, y_test = train_test_split(X, y, test_size=0.2, random_state=0)\nX_train, X_val, y_train, y_val = train_test_split(X_dev, y_dev, test_size=0.25, random_state=0)\n\nbest_depth, best_val = 0, 0.0\nfor depth in range(2, 16):\n    tree = DecisionTreeClassifier(max_depth=depth, random_state=0)\n    tree.fit(X_train, y_train)\n    train_acc = tree.score(X_train, y_train)\n    val_acc = tree.score(X_val, y_val)\n    print(depth, train_acc, val_acc)\n    if val_acc > best_val:\n        best_depth, best_val = depth, val_acc\n\nfinal_tree = DecisionTreeClassifier(max_depth=best_depth, random_state=0)\nfinal_tree.fit(X_dev, y_dev)\nprint(\"test accuracy\", final_tree.score(X_test, y_test))\n",
+  "index_splits": [],
+  "expected": []
+ },
+ {
+  "id": "e01_sales_lags_random_split",
+  "tier": "core",
+  "category": "PG008",
+  "section": "E",
+  "rationale": "Rows with lagged sales are split at random, so neighbours sit on both sides.",
+  "filename": "e01_sales_lags_random_split.py",
+  "source": "import pandas as pd\nfrom sklearn.ensemble import RandomForestRegressor\nfrom sklearn.metrics import mean_absolute_error\nfrom sklearn.model_selection import train_test_split\n\nsales = pd.read_csv(\"daily_sales.csv\", parse_dates=[\"date\"]).sort_values(\"date\")\nsales[\"lag_1\"] = sales[\"units\"].shift(1)\nsales[\"lag_7\"] = sales[\"units\"].shift(7)\nsales[\"dow\"] = sales[\"date\"].dt.dayofweek\nsales = sales.dropna()\n\nX = sales[[\"lag_1\", \"lag_7\", \"dow\"]]\ny = sales[\"units\"]\nX_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42)\n\nrf = RandomForestRegressor(n_estimators=200)\nrf.fit(X_train, y_train)\nprint(mean_absolute_error(y_test, rf.predict(X_test)))\n",
+  "index_splits": [],
+  "expected": [
+   {
+    "cell": 0,
+    "line": 14,
+    "code": "PG008"
+   }
+  ]
+ },
+ {
+  "id": "e02_stock_direction_shuffled_folds",
+  "tier": "core",
+  "category": "PG008",
+  "section": "E",
+  "rationale": "Return features go through shuffled folds; the shifted close is only the target.",
+  "filename": "e02_stock_direction_shuffled_folds.py",
+  "source": "import pandas as pd\nfrom sklearn.linear_model import LogisticRegression\nfrom sklearn.model_selection import StratifiedKFold, cross_val_score\n\npx = pd.read_csv(\"AAPL.csv\", index_col=\"Date\", parse_dates=True)\npx[\"ret_1\"] = px[\"Close\"].pct_change()\npx[\"ret_5\"] = px[\"Close\"].pct_change(5)\npx[\"dvol\"] = px[\"Volume\"].diff()\npx[\"up\"] = (px[\"Close\"].shift(-1) > px[\"Close\"]).astype(int)\npx = px.dropna()\n\nX = px[[\"ret_1\", \"ret_5\", \"dvol\"]]\ny = px[\"up\"]\nlogit = LogisticRegression()\nacc = cross_val_score(logit, X, y, cv=StratifiedKFold(n_splits=5, shuffle=True, random_state=0))\nprint(\"directional accuracy\", acc)\n",
+  "index_splits": [],
+  "expected": [
+   {
+    "cell": 0,
+    "line": 15,
+    "code": "PG008"
+   }
+  ]
+ },
+ {
+  "id": "e03_tomorrow_in_the_features",
+  "tier": "core",
+  "category": "PG008",
+  "section": "E",
+  "rationale": "Tomorrow's temperature and tomorrow's pressure change stay in the feature list.",
+  "filename": "e03_tomorrow_in_the_features.py",
+  "source": "import pandas as pd\nfrom sklearn.linear_model import Ridge\nfrom sklearn.model_selection import train_test_split\n\nwx = pd.read_csv(\"weather.csv\", parse_dates=[\"day\"]).sort_values(\"day\")\nwx[\"temp_next\"] = wx[\"temp\"].shift(-1)\nwx[\"pressure_step\"] = wx[\"pressure\"].diff(-1)\nwx = wx.dropna()\n\nfeature_names = [\"temp\", \"temp_next\", \"pressure\", \"pressure_step\", \"humidity\"]\nX = wx[feature_names]\ny = wx[\"rain_mm\"]\nX_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, shuffle=False)\n\nridge = Ridge().fit(X_train, y_train)\nprint(ridge.score(X_test, y_test))\n",
+  "index_splits": [],
+  "expected": [
+   {
+    "cell": 0,
+    "line": 6,
+    "code": "PG008"
+   },
+   {
+    "cell": 0,
+    "line": 7,
+    "code": "PG008"
+   }
+  ]
+ },
+ {
+  "id": "e04_backfilled_lags_random_split",
+  "tier": "core",
+  "category": "PG008",
+  "section": "E",
+  "rationale": "Lag gaps are filled backwards from later rows, then rows are split at random.",
+  "filename": "e04_backfilled_lags_random_split.py",
+  "source": "import pandas as pd\nfrom sklearn.ensemble import GradientBoostingRegressor\nfrom sklearn.model_selection import train_test_split\n\nload = pd.read_csv(\"grid_load.csv\", parse_dates=[\"ts\"]).sort_values(\"ts\")\nload[\"prev_hour\"] = load[\"mw\"].shift(1)\nload[\"prev_day\"] = load[\"mw\"].shift(24)\nload[\"hour\"] = load[\"ts\"].dt.hour\nload = load.bfill()\n\ncols = [\"prev_hour\", \"prev_day\", \"hour\"]\nXtr, Xte, ytr, yte = train_test_split(load[cols], load[\"mw\"], test_size=0.25)\ngbr = GradientBoostingRegressor(max_depth=4)\ngbr.fit(Xtr, ytr)\nprint(\"R2\", gbr.score(Xte, yte))\n",
+  "index_splits": [],
+  "expected": [
+   {
+    "cell": 0,
+    "line": 9,
+    "code": "PG008"
+   },
+   {
+    "cell": 0,
+    "line": 12,
+    "code": "PG008"
+   }
+  ]
+ },
+ {
+  "id": "e05_centred_window_random_split",
+  "tier": "core",
+  "category": "PG008",
+  "section": "E",
+  "rationale": "A centred window reads later rows, and the windowed rows are split at random.",
+  "filename": "e05_centred_window_random_split.py",
+  "source": "import numpy as np\nimport pandas as pd\nfrom sklearn.model_selection import train_test_split\nfrom sklearn.neighbors import KNeighborsRegressor\n\nkernel = np.array([0.05, 0.25, 0.4, 0.25, 0.05])\necg = pd.read_csv(\"vibration.csv\")\necg[\"smooth\"] = ecg[\"amp\"].rolling(5, center=True).apply(lambda w: np.dot(w, kernel), raw=True)\necg = ecg.dropna()\n\nX = ecg[[\"amp\", \"smooth\", \"rpm\"]]\ny = ecg[\"wear\"]\nX_tr, X_te, y_tr, y_te = train_test_split(X, y, random_state=0)\nknn = KNeighborsRegressor(n_neighbors=9)\nknn.fit(X_tr, y_tr)\nprint(knn.score(X_te, y_te))\n",
+  "index_splits": [],
+  "expected": [
+   {
+    "cell": 0,
+    "line": 8,
+    "code": "PG008"
+   },
+   {
+    "cell": 0,
+    "line": 13,
+    "code": "PG008"
+   }
+  ]
+ },
+ {
+  "id": "e06_lagged_demand_shuffled_loop",
+  "tier": "core",
+  "category": "PG008",
+  "section": "E",
+  "rationale": "A hand-written loop uses shuffled folds on lagged demand.",
+  "filename": "e06_lagged_demand_shuffled_loop.py",
+  "source": "import pandas as pd\nfrom sklearn.linear_model import LinearRegression\nfrom sklearn.metrics import mean_squared_error\nfrom sklearn.model_selection import KFold\n\ndemand = pd.read_csv(\"bike_demand.csv\").sort_values(\"datetime\")\ndemand[\"y_lag1\"] = demand[\"count\"].shift(1)\ndemand[\"y_lag2\"] = demand[\"count\"].shift(2)\ndemand[\"momentum\"] = demand[\"y_lag1\"] - demand[\"y_lag2\"]\ndemand = demand.dropna().reset_index(drop=True)\n\nX = demand[[\"y_lag1\", \"y_lag2\", \"momentum\", \"temp\"]].values\ny = demand[\"count\"].values\nerrors = []\nfor tr, te in KFold(n_splits=5, shuffle=True, random_state=13).split(X):\n    lr = LinearRegression().fit(X[tr], y[tr])\n    errors.append(mean_squared_error(y[te], lr.predict(X[te])))\nprint(errors)\n",
+  "index_splits": [],
+  "expected": [
+   {
+    "cell": 0,
+    "line": 15,
+    "code": "PG008"
+   }
+  ]
+ },
+ {
+  "id": "e07_lag_module_scaled_and_shuffled",
+  "tier": "core",
+  "category": "PG008",
+  "section": "E",
+  "rationale": "Imported lag features are scaled over all rows and then split at random.",
+  "filename": "forecast.py",
+  "files": {
+   "forecast.py": "import pandas as pd\nfrom sklearn.model_selection import train_test_split\nfrom sklearn.preprocessing import StandardScaler\nfrom sklearn.svm import SVR\nfrom lags import add_history\n\nFEATURES = [\"flow_prev\", \"flow_prev2\", \"rain\"]\n\nriver = pd.read_csv(\"river.csv\", parse_dates=[\"date\"])\nriver = add_history(river)\nX = StandardScaler().fit_transform(river[FEATURES])\nX_train, X_test, y_train, y_test = train_test_split(X, river[\"flow\"], random_state=1)\n\nsvr = SVR(C=5).fit(X_train, y_train)\nprint(svr.score(X_test, y_test))\n",
+   "lags.py": "def add_history(frame):\n    out = frame.sort_values(\"date\").copy()\n    out[\"flow_prev\"] = out[\"flow\"].shift(1)\n    out[\"flow_prev2\"] = out[\"flow\"].shift(2)\n    return out.dropna()\n"
+  },
+  "index_splits": [],
+  "expected": [
+   {
+    "cell": 0,
+    "line": 11,
+    "code": "PG001"
+   },
+   {
+    "cell": 0,
+    "line": 12,
+    "code": "PG008"
+   }
+  ]
+ },
+ {
+  "id": "e08_next_day_label_no_lags",
+  "tier": "core",
+  "category": "clean",
+  "section": "E",
+  "rationale": "shift(-1) only builds the label and no feature looks at other rows.",
+  "filename": "e08_next_day_label_no_lags.py",
+  "source": "import pandas as pd\nfrom sklearn.ensemble import RandomForestClassifier\nfrom sklearn.metrics import accuracy_score\nfrom sklearn.model_selection import train_test_split\n\nspx = pd.read_csv(\"spx.csv\")\nspx[\"target\"] = (spx[\"close\"].shift(-1) > spx[\"close\"]).astype(int)\nspx[\"range\"] = spx[\"high\"] - spx[\"low\"]\nspx = spx.iloc[:-1]\n\nX = spx[[\"open\", \"high\", \"low\", \"volume\", \"range\"]]\ny = spx[\"target\"]\nX_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=1)\nclf = RandomForestClassifier(min_samples_split=100, random_state=1)\nclf.fit(X_train, y_train)\nprint(accuracy_score(y_test, clf.predict(X_test)))\n",
+  "index_splits": [],
+  "expected": []
+ },
+ {
+  "id": "e09_lags_ordered_split",
+  "tier": "core",
+  "category": "clean",
+  "section": "E",
+  "rationale": "Lagged rows are split in time order, gaps are filled forward and shift(-1) is the target.",
+  "filename": "e09_lags_ordered_split.py",
+  "source": "import pandas as pd\nfrom sklearn.ensemble import GradientBoostingRegressor\nfrom sklearn.model_selection import train_test_split\n\nstore = pd.read_csv(\"store.csv\", parse_dates=[\"date\"]).sort_values(\"date\")\nstore[\"visitors\"] = store[\"visitors\"].ffill()\nstore[\"yesterday\"] = store[\"visitors\"].shift(1)\nstore[\"last_week\"] = store[\"visitors\"].shift(7)\nstore[\"tomorrow\"] = store[\"visitors\"].shift(-1)\nstore = store.dropna()\n\ny = store[\"tomorrow\"]\nX = store.drop(columns=[\"tomorrow\", \"date\"])\nX_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.15, shuffle=False)\ngb = GradientBoostingRegressor().fit(X_train, y_train)\nprint(\"r2\", gb.score(X_test, y_test))\n",
+  "index_splits": [],
+  "expected": []
+ },
+ {
+  "id": "e10_lags_time_series_cv",
+  "tier": "core",
+  "category": "clean",
+  "section": "E",
+  "rationale": "Lagged features are validated with TimeSeriesSplit and a pipeline.",
+  "filename": "e10_lags_time_series_cv.py",
+  "source": "import pandas as pd\nfrom sklearn.linear_model import Ridge\nfrom sklearn.model_selection import TimeSeriesSplit, cross_val_score\nfrom sklearn.pipeline import make_pipeline\nfrom sklearn.preprocessing import StandardScaler\n\ngas = pd.read_csv(\"gas_usage.csv\", parse_dates=[\"month\"]).set_index(\"month\").sort_index()\ngas[\"m1\"] = gas[\"usage\"].shift(1)\ngas[\"m12\"] = gas[\"usage\"].shift(12)\ngas[\"d1\"] = gas[\"m1\"].diff()\ngas = gas.dropna()\n\nX, y = gas[[\"m1\", \"m12\", \"d1\"]], gas[\"usage\"]\ntscv = TimeSeriesSplit(n_splits=6)\npipe = make_pipeline(StandardScaler(), Ridge(alpha=1.0))\nprint(cross_val_score(pipe, X, y, cv=tscv, scoring=\"neg_mean_absolute_error\"))\n",
+  "index_splits": [],
+  "expected": []
+ },
+ {
+  "id": "e11_lags_positional_cut",
+  "tier": "core",
+  "category": "clean",
+  "section": "E",
+  "rationale": "Lagged rows are cut at a position in time order and the scaler learns from the early part.",
+  "filename": "e11_lags_positional_cut.py",
+  "source": "import pandas as pd\nfrom sklearn.metrics import mean_absolute_error\nfrom sklearn.neural_network import MLPRegressor\nfrom sklearn.preprocessing import MinMaxScaler\n\nwind = pd.read_csv(\"wind_farm.csv\", parse_dates=[\"time\"]).sort_values(\"time\")\nwind[\"p_lag1\"] = wind[\"power\"].shift(1)\nwind[\"p_change\"] = wind[\"p_lag1\"].diff()\nwind = wind.dropna()\nX = wind[[\"p_lag1\", \"p_change\", \"speed\"]]\ny = wind[\"power\"]\n\nsplit_at = int(len(wind) * 0.7)\nX_past, X_future = X.iloc[:split_at], X.iloc[split_at:]\ny_past, y_future = y.iloc[:split_at], y.iloc[split_at:]\n\nmm = MinMaxScaler().fit(X_past)\nmlp = MLPRegressor(hidden_layer_sizes=(32, 16), max_iter=1000)\nmlp.fit(mm.transform(X_past), y_past)\nprint(mean_absolute_error(y_future, mlp.predict(mm.transform(X_future))))\n",
+  "index_splits": [],
+  "expected": []
+ },
+ {
+  "id": "e12_dates_without_lags",
+  "tier": "core",
+  "category": "clean",
+  "section": "E",
+  "rationale": "The data has a date column and calendar features but no feature built from other rows.",
+  "filename": "e12_dates_without_lags.py",
+  "source": "import pandas as pd\nfrom sklearn.ensemble import RandomForestRegressor\nfrom sklearn.model_selection import train_test_split\n\ntrips = pd.read_csv(\"trips.csv\", parse_dates=[\"pickup\"])\ntrips = trips.sort_values(\"pickup\")\ntrips[\"hour\"] = trips[\"pickup\"].dt.hour\ntrips[\"weekday\"] = trips[\"pickup\"].dt.weekday\ntrips[\"month\"] = trips[\"pickup\"].dt.month\n\nX = trips[[\"hour\", \"weekday\", \"month\", \"distance\"]]\ny = trips[\"duration\"]\nX_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=0)\nforest = RandomForestRegressor(n_estimators=80, n_jobs=-1)\nforest.fit(X_train, y_train)\nprint(forest.score(X_test, y_test))\n",
+  "index_splits": [],
+  "expected": []
+ },
+ {
+  "id": "e13_diff_only_plotted",
+  "tier": "core",
+  "category": "clean",
+  "section": "E",
+  "rationale": "The differenced column is plotted and never selected as a feature.",
+  "filename": "e13_diff_only_plotted.py",
+  "source": "import matplotlib.pyplot as plt\nimport pandas as pd\nfrom sklearn.linear_model import LinearRegression\nfrom sklearn.model_selection import train_test_split\n\nkiln = pd.read_csv(\"kiln_runs.csv\")\nkiln[\"temp_change\"] = kiln[\"temp\"].diff()\nkiln[\"temp_change\"].plot(title=\"run to run change\")\nplt.show()\n\nX = kiln[[\"temp\", \"moisture\", \"feed_rate\"]]\ny = kiln[\"strength\"]\nX_tr, X_te, y_tr, y_te = train_test_split(X, y, random_state=77)\nols = LinearRegression()\nols.fit(X_tr, y_tr)\nprint(\"R^2 on held-out runs:\", ols.score(X_te, y_te))\n",
+  "index_splits": [],
+  "expected": []
+ },
+ {
+  "id": "f01_groups_with_integer_cv",
+  "tier": "core",
+  "category": "PG009",
+  "section": "F",
+  "rationale": "groups= is passed but cv=5 builds folds that ignore it.",
+  "filename": "f01_groups_with_integer_cv.py",
+  "source": "import pandas as pd\nfrom sklearn.ensemble import RandomForestClassifier\nfrom sklearn.model_selection import cross_val_score\n\neeg = pd.read_csv(\"eeg_windows.csv\")\ngroups = eeg[\"subject\"]\ny = eeg[\"seizure\"]\nX = eeg.drop(columns=[\"subject\", \"seizure\"])\n\nrf = RandomForestClassifier(n_estimators=400, class_weight=\"balanced\", random_state=0)\nscores = cross_val_score(rf, X, y, groups=groups, cv=5, scoring=\"roc_auc\")\nprint(\"per-subject AUC\", scores)\n",
+  "index_splits": [],
+  "expected": [
+   {
+    "cell": 0,
+    "line": 11,
+    "code": "PG009"
+   }
+  ]
+ },
+ {
+  "id": "f02_kfold_split_given_groups",
+  "tier": "core",
+  "category": "PG009",
+  "section": "F",
+  "rationale": "KFold.split accepts the groups argument and ignores it.",
+  "filename": "f02_kfold_split_given_groups.py",
+  "source": "import pandas as pd\nfrom sklearn.model_selection import KFold\nfrom sklearn.pipeline import make_pipeline\nfrom sklearn.preprocessing import StandardScaler\nfrom sklearn.svm import SVC\n\ngait = pd.read_csv(\"gait.csv\")\nperson = gait[\"person\"].values\ny = gait[\"activity\"].values\nX = gait.filter(like=\"acc_\").values\n\nkf = KFold(n_splits=6)\nacc = []\nfor tr, te in kf.split(X, y, person):\n    clf = make_pipeline(StandardScaler(), SVC())\n    clf.fit(X[tr], y[tr])\n    acc.append(clf.score(X[te], y[te]))\nprint(acc)\n",
+  "index_splits": [],
+  "expected": [
+   {
+    "cell": 0,
+    "line": 14,
+    "code": "PG009"
+   }
+  ]
+ },
+ {
+  "id": "f03_running_spend_random_rows",
+  "tier": "core",
+  "category": "PG009",
+  "section": "F",
+  "rationale": "Running spend per customer is a feature and the customer's rows are split at random.",
+  "filename": "f03_running_spend_random_rows.py",
+  "source": "import pandas as pd\nfrom sklearn.ensemble import GradientBoostingClassifier\nfrom sklearn.metrics import roc_auc_score\nfrom sklearn.model_selection import train_test_split\n\norders = pd.read_csv(\"orders.csv\").sort_values(\"ordered_at\")\norders[\"spend_so_far\"] = orders.groupby(\"customer_id\")[\"amount\"].cumsum()\n\nX = orders[[\"amount\", \"spend_so_far\", \"n_items\"]]\ny = orders[\"returned\"]\nX_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=0)\n\ngbc = GradientBoostingClassifier().fit(X_train, y_train)\nprint(roc_auc_score(y_test, gbc.predict_proba(X_test)[:, 1]))\n",
+  "index_splits": [],
+  "expected": [
+   {
+    "cell": 0,
+    "line": 11,
+    "code": "PG009"
+   }
+  ]
+ },
+ {
+  "id": "f04_patient_mean_random_rows",
+  "tier": "core",
+  "category": "PG009",
+  "section": "F",
+  "rationale": "A per-patient mean over all rows is a full-data statistic, and patients straddle the row split.",
+  "filename": "f04_patient_mean_random_rows.py",
+  "source": "import pandas as pd\nfrom sklearn.linear_model import LogisticRegression\nfrom sklearn.model_selection import train_test_split\n\nvisits = pd.read_csv(\"visits.csv\")\nvisits[\"bp_usual\"] = visits.groupby(\"patient_id\")[\"bp\"].transform(\"mean\")\nvisits[\"bp_delta\"] = visits[\"bp\"] - visits[\"bp_usual\"]\n\ny = visits[\"readmitted\"]\nX = visits.drop(columns=[\"patient_id\", \"readmitted\"])\nX_tr, X_te, y_tr, y_te = train_test_split(X, y, stratify=y, random_state=10)\n\nlr = LogisticRegression(max_iter=2000)\nlr.fit(X_tr, y_tr)\nprint(\"accuracy\", lr.score(X_te, y_te))\n",
+  "index_splits": [],
+  "expected": [
+   {
+    "cell": 0,
+    "line": 6,
+    "code": "PG003"
+   },
+   {
+    "cell": 0,
+    "line": 11,
+    "code": "PG009"
+   }
+  ]
+ },
+ {
+  "id": "f05_grouped_and_random_holdout",
+  "tier": "core",
+  "category": "PG009",
+  "section": "F",
+  "rationale": "The same rows are split by speaker and also at random by row.",
+  "filename": "f05_grouped_and_random_holdout.py",
+  "source": "import pandas as pd\nfrom sklearn.ensemble import RandomForestClassifier\nfrom sklearn.model_selection import GroupShuffleSplit, train_test_split\n\nvoice = pd.read_csv(\"voice.csv\")\nspeakers = voice[\"speaker\"]\ny = voice[\"emotion\"]\nX = voice.drop(columns=[\"speaker\", \"emotion\"])\n\nX_tr, X_te, y_tr, y_te = train_test_split(X, y, test_size=0.2, random_state=0)\nby_row = RandomForestClassifier(random_state=0).fit(X_tr, y_tr)\nprint(\"random rows\", by_row.score(X_te, y_te))\n\ngss = GroupShuffleSplit(n_splits=1, test_size=0.2, random_state=0)\ntr, te = next(gss.split(X, y, groups=speakers))\nby_speaker = RandomForestClassifier(random_state=0).fit(X.iloc[tr], y.iloc[tr])\nprint(\"new speakers\", by_speaker.score(X.iloc[te], y.iloc[te]))\n",
+  "index_splits": [],
+  "expected": [
+   {
+    "cell": 0,
+    "line": 10,
+    "code": "PG009"
+   }
+  ]
+ },
+ {
+  "id": "f06_user_lag_random_rows",
+  "tier": "core",
+  "category": "PG009",
+  "section": "F",
+  "rationale": "A per-user lag reaches a random row split: neighbouring days and the same user on both sides.",
+  "filename": "f06_user_lag_random_rows.py",
+  "source": "import pandas as pd\nfrom sklearn.metrics import mean_absolute_error\nfrom sklearn.model_selection import train_test_split\nfrom sklearn.tree import DecisionTreeRegressor\n\nsteps = pd.read_csv(\"fitbit.csv\", parse_dates=[\"day\"])\nsteps = steps.sort_values([\"user_id\", \"day\"])\nsteps[\"steps_prev\"] = steps.groupby(\"user_id\")[\"steps\"].shift(1)\nsteps = steps.dropna()\n\nX = steps[[\"steps_prev\", \"sleep_hours\", \"weight\"]]\ny = steps[\"steps\"]\nX_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.25, random_state=0)\n\nmodel = DecisionTreeRegressor(min_samples_leaf=10)\nmodel.fit(X_train, y_train)\nprint(mean_absolute_error(y_test, model.predict(X_test)))\n",
+  "index_splits": [],
+  "expected": [
+   {
+    "cell": 0,
+    "line": 13,
+    "code": "PG008"
+   },
+   {
+    "cell": 0,
+    "line": 13,
+    "code": "PG009"
+   }
+  ]
+ },
+ {
+  "id": "f07_groups_with_group_kfold",
+  "tier": "core",
+  "category": "clean",
+  "section": "F",
+  "rationale": "groups= goes to GroupKFold, which keeps each subject in one fold.",
+  "filename": "f07_groups_with_group_kfold.py",
+  "source": "import pandas as pd\nfrom sklearn.model_selection import GroupKFold, cross_validate\nfrom sklearn.neighbors import KNeighborsClassifier\nfrom sklearn.pipeline import make_pipeline\nfrom sklearn.preprocessing import StandardScaler\n\nemg = pd.read_csv(\"emg.csv\")\nsubject = emg[\"subject\"]\nX = emg.drop(columns=[\"subject\", \"gesture\"])\ny = emg[\"gesture\"]\n\nknn = make_pipeline(StandardScaler(), KNeighborsClassifier(n_neighbors=5))\nout = cross_validate(knn, X, y, groups=subject, cv=GroupKFold(n_splits=8))\nprint(out[\"test_score\"])\n",
+  "index_splits": [],
+  "expected": []
+ },
+ {
+  "id": "f08_id_column_dropped",
+  "tier": "core",
+  "category": "clean",
+  "section": "F",
+  "rationale": "An id column exists and is dropped; nothing shows repeated rows per customer.",
+  "filename": "f08_id_column_dropped.py",
+  "source": "import pandas as pd\nfrom sklearn.ensemble import RandomForestClassifier\nfrom sklearn.metrics import classification_report\nfrom sklearn.model_selection import train_test_split\n\ntelco = pd.read_csv(\"telco_churn.csv\")\nprint(telco[\"customer_id\"].head())\ntelco = telco.drop(columns=[\"customer_id\"])\n\ny = telco[\"Churn\"].map({\"No\": 0, \"Yes\": 1})\nX = telco[[\"tenure\", \"MonthlyCharges\", \"SeniorCitizen\"]]\nX_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, stratify=y, random_state=0)\n\nrf = RandomForestClassifier(n_estimators=250)\nrf.fit(X_train, y_train)\nprint(classification_report(y_test, rf.predict(X_test)))\n",
+  "index_splits": [],
+  "expected": []
+ },
+ {
+  "id": "f09_running_dose_grouped_holdout",
+  "tier": "core",
+  "category": "clean",
+  "section": "F",
+  "rationale": "A per-patient running total is used, but whole patients are held out.",
+  "filename": "f09_running_dose_grouped_holdout.py",
+  "source": "import pandas as pd\nfrom sklearn.linear_model import LogisticRegression\nfrom sklearn.model_selection import GroupShuffleSplit\n\nicu = pd.read_csv(\"icu.csv\").sort_values([\"patient_id\", \"hour\"])\nicu[\"dose_total\"] = icu.groupby(\"patient_id\")[\"dose\"].cumsum()\n\nX = icu[[\"dose\", \"dose_total\", \"heart_rate\"]]\ny = icu[\"event\"]\nsplitter = GroupShuffleSplit(n_splits=1, test_size=0.3, random_state=4)\ntrain_idx, test_idx = next(splitter.split(X, y, groups=icu[\"patient_id\"]))\n\nclf = LogisticRegression(max_iter=1000)\nclf.fit(X.iloc[train_idx], y.iloc[train_idx])\nprint(clf.score(X.iloc[test_idx], y.iloc[test_idx]))\n",
+  "index_splits": [],
+  "expected": []
+ },
+ {
+  "id": "f10_running_total_by_region",
+  "tier": "core",
+  "category": "clean",
+  "section": "F",
+  "rationale": "The running total is per region, which is not an entity identifier.",
+  "filename": "f10_running_total_by_region.py",
+  "source": "import pandas as pd\nfrom sklearn.linear_model import Ridge\nfrom sklearn.model_selection import train_test_split\n\nads = pd.read_csv(\"ad_spend.csv\")\nads[\"region_total\"] = ads.groupby(\"region\")[\"spend\"].cumsum()\nads[\"share\"] = ads[\"spend\"] / ads[\"region_total\"]\n\nX = ads[[\"spend\", \"region_total\", \"share\"]]\ny = ads[\"conversions\"]\nX_a, X_b, y_a, y_b = train_test_split(X, y, test_size=0.2, random_state=9)\nridge = Ridge(alpha=0.5)\nridge.fit(X_a, y_a)\nprint(\"R2 =\", ridge.score(X_b, y_b))\n",
+  "index_splits": [],
+  "expected": []
+ },
+ {
+  "id": "f11_one_row_per_customer",
+  "tier": "core",
+  "category": "clean",
+  "section": "F",
+  "rationale": "The table is reduced to one row per customer before a random split.",
+  "filename": "f11_one_row_per_customer.py",
+  "source": "import pandas as pd\nfrom sklearn.ensemble import RandomForestClassifier\nfrom sklearn.model_selection import train_test_split\n\nevents = pd.read_csv(\"subscriptions.csv\").sort_values(\"event_time\")\nlatest = events.groupby(\"customer_id\")[[\"seats\", \"plan_level\", \"tickets\", \"cancelled\"]].last()\nlatest = latest.reset_index()\n\ny = latest[\"cancelled\"]\nX = latest[[\"seats\", \"plan_level\", \"tickets\"]]\nX_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=0)\nrf = RandomForestClassifier(n_estimators=100, random_state=0)\nrf.fit(X_train, y_train)\nprint(\"accuracy on new customers\", rf.score(X_test, y_test))\n",
+  "index_splits": [],
+  "expected": []
+ },
+ {
+  "id": "f12_stratified_group_loop",
+  "tier": "core",
+  "category": "clean",
+  "section": "F",
+  "rationale": "The fold loop uses a group-aware splitter with the patient column.",
+  "filename": "f12_stratified_group_loop.py",
+  "source": "import numpy as np\nimport pandas as pd\nfrom sklearn.metrics import balanced_accuracy_score\nfrom sklearn.model_selection import StratifiedGroupKFold\nfrom sklearn.svm import LinearSVC\n\nlesions = pd.read_csv(\"lesion_features.csv\")\npid = lesions[\"patient_id\"].to_numpy()\ny = lesions[\"malignant\"].to_numpy()\nX = lesions.drop(columns=[\"patient_id\", \"malignant\"]).to_numpy()\n\nsgkf = StratifiedGroupKFold(n_splits=5, shuffle=True, random_state=0)\nbal = []\nfor fold, (tr, te) in enumerate(sgkf.split(X, y, groups=pid)):\n    svc = LinearSVC(dual=False)\n    svc.fit(X[tr], y[tr])\n    bal.append(balanced_accuracy_score(y[te], svc.predict(X[te])))\n    print(fold, bal[-1])\nprint(\"mean\", np.mean(bal))\n",
+  "index_splits": [],
+  "expected": []
+ },
+ {
+  "id": "f13_two_unrelated_tables",
+  "tier": "core",
+  "category": "clean",
+  "section": "F",
+  "rationale": "One table is validated by group and a different table is split at random.",
+  "filename": "f13_two_unrelated_tables.py",
+  "source": "import pandas as pd\nfrom sklearn.linear_model import LogisticRegression, Ridge\nfrom sklearn.model_selection import GroupKFold, cross_val_score, train_test_split\n\n# study 1: repeated recordings per subject\nrec = pd.read_csv(\"recordings.csv\")\nrec_X = rec[[\"f0\", \"jitter\", \"shimmer\"]]\nprint(cross_val_score(LogisticRegression(), rec_X, rec[\"dx\"], groups=rec[\"subject\"], cv=GroupKFold(5)))\n\n# study 2: one row per building\nbld = pd.read_csv(\"buildings.csv\")\nb_train, b_test, u_train, u_test = train_test_split(bld[[\"age\", \"floors\"]], bld[\"eui\"], random_state=0)\nridge = Ridge().fit(b_train, u_train)\nprint(ridge.score(b_test, u_test))\n",
+  "index_splits": [],
+  "expected": []
+ },
+ {
+  "id": "g01_xgb_native_early_stop_on_test",
+  "tier": "core",
+  "category": "PG005",
+  "section": "G",
+  "rationale": "xgb.train picks the number of rounds by watching the test DMatrix.",
+  "filename": "g01_xgb_native_early_stop_on_test.py",
+  "source": "import pandas as pd\nimport xgboost as xgb\nfrom sklearn.metrics import roc_auc_score\nfrom sklearn.model_selection import train_test_split\n\nclaims = pd.read_csv(\"claims.csv\")\ny = claims.pop(\"fraudulent\")\nX_train, X_test, y_train, y_test = train_test_split(claims, y, test_size=0.2, random_state=0)\n\ndtrain = xgb.DMatrix(X_train, label=y_train)\ndtest = xgb.DMatrix(X_test, label=y_test)\nparams = {\"objective\": \"binary:logistic\", \"eta\": 0.05, \"max_depth\": 6, \"eval_metric\": \"auc\"}\nbst = xgb.train(params, dtrain, num_boost_round=5000, evals=[(dtest, \"test\")], early_stopping_rounds=50)\n\nprint(\"AUC\", roc_auc_score(y_test, bst.predict(dtest)))\n",
+  "index_splits": [],
+  "expected": [
+   {
+    "cell": 0,
+    "line": 13,
+    "code": "PG005"
+   }
+  ]
+ },
+ {
+  "id": "g02_tokenizer_on_all_texts",
+  "tier": "core",
+  "category": "PG001",
+  "section": "G",
+  "rationale": "The Keras tokenizer builds its vocabulary from every text before the split.",
+  "filename": "g02_tokenizer_on_all_texts.py",
+  "source": "import pandas as pd\nfrom sklearn.model_selection import train_test_split\nfrom tensorflow import keras\nfrom tensorflow.keras import layers\nfrom tensorflow.keras.preprocessing.sequence import pad_sequences\nfrom tensorflow.keras.preprocessing.text import Tokenizer\n\nreviews = pd.read_csv(\"imdb_reviews.csv\")\ntexts = reviews[\"review\"]\nlabels = reviews[\"positive\"]\n\ntok = Tokenizer(num_words=10000, oov_token=\"<unk>\")\ntok.fit_on_texts(texts)\npadded = pad_sequences(tok.texts_to_sequences(texts), maxlen=200)\nX_train, X_test, y_train, y_test = train_test_split(padded, labels, test_size=0.2, random_state=0)\n\nmodel = keras.Sequential([\n    layers.Embedding(10000, 32),\n    layers.GlobalAveragePooling1D(),\n    layers.Dense(1, activation=\"sigmoid\"),\n])\nmodel.compile(optimizer=\"adam\", loss=\"binary_crossentropy\", metrics=[\"accuracy\"])\nmodel.fit(X_train, y_train, epochs=5, validation_split=0.1)\nprint(model.evaluate(X_test, y_test))\n",
+  "index_splits": [],
+  "expected": [
+   {
+    "cell": 0,
+    "line": 13,
+    "code": "PG001"
+   }
+  ]
+ },
+ {
+  "id": "g03_normalization_adapted_to_test",
+  "tier": "core",
+  "category": "PG002",
+  "section": "G",
+  "rationale": "A second Normalization layer is adapted to the held-out rows.",
+  "filename": "g03_normalization_adapted_to_test.py",
+  "source": "import numpy as np\nimport tensorflow as tf\nfrom sklearn.model_selection import train_test_split\n\nX = np.load(\"spectra.npy\").astype(\"float32\")\ny = np.load(\"grade.npy\")\nx_train, x_test, y_train, y_test = train_test_split(X, y, test_size=0.2)\n\ntrain_norm = tf.keras.layers.Normalization()\ntrain_norm.adapt(x_train)\ntest_norm = tf.keras.layers.Normalization()\ntest_norm.adapt(x_test)\nx_train = train_norm(x_train)\nx_test = test_norm(x_test)\n\nnet = tf.keras.Sequential([tf.keras.layers.Dense(64, activation=\"relu\"), tf.keras.layers.Dense(1)])\nnet.compile(loss=\"mse\", optimizer=\"adam\")\nnet.fit(x_train, y_train, epochs=20, batch_size=64, verbose=0)\nprint(\"mse\", net.evaluate(x_test, y_test, verbose=0))\n",
+  "index_splits": [],
+  "expected": [
+   {
+    "cell": 0,
+    "line": 12,
+    "code": "PG002"
+   }
+  ]
+ },
+ {
+  "id": "g04_polars_fill_dummies_lgb_early_stop",
+  "tier": "core",
+  "category": "PG003",
+  "section": "G",
+  "rationale": "Polars mean fill and dummies use all rows, then LightGBM stops early on the test Dataset.",
+  "filename": "g04_polars_fill_dummies_lgb_early_stop.py",
+  "source": "import lightgbm as lgb\nimport polars as pl\nfrom sklearn.metrics import roc_auc_score\nfrom sklearn.model_selection import train_test_split\n\ndf = pl.read_csv(\"telecom.csv\")\ndf = df.with_columns(pl.col(\"tenure\").fill_null(pl.col(\"tenure\").mean()))\ndf = df.to_dummies(columns=[\"plan\"])\n\nX = df.drop(\"churned\").to_numpy()\ny = df[\"churned\"].to_numpy()\nX_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=0)\n\ntrain_set = lgb.Dataset(X_train, label=y_train)\ntest_set = lgb.Dataset(X_test, label=y_test, reference=train_set)\nparams = {\"objective\": \"binary\", \"metric\": \"auc\", \"learning_rate\": 0.03}\nbooster = lgb.train(params, train_set, num_boost_round=3000, valid_sets=[test_set], early_stopping_rounds=100)\nprint(roc_auc_score(y_test, booster.predict(X_test)))\n",
+  "index_splits": [],
+  "expected": [
+   {
+    "cell": 0,
+    "line": 7,
+    "code": "PG003"
+   },
+   {
+    "cell": 0,
+    "line": 8,
+    "code": "PG001"
+   },
+   {
+    "cell": 0,
+    "line": 17,
+    "code": "PG005"
+   }
+  ]
+ },
+ {
+  "id": "g05_torch_scaled_before_random_split",
+  "tier": "core",
+  "category": "PG001",
+  "section": "G",
+  "rationale": "The scaler learns from all rows before torch random_split.",
+  "filename": "g05_torch_scaled_before_random_split.py",
+  "source": "import numpy as np\nimport torch\nfrom sklearn.preprocessing import StandardScaler\nfrom torch import nn\nfrom torch.utils.data import DataLoader, TensorDataset, random_split\n\nfeatures = np.load(\"features.npy\")\nlabels = np.load(\"labels.npy\")\nfeatures = StandardScaler().fit_transform(features)\n\nds = TensorDataset(torch.tensor(features, dtype=torch.float32), torch.tensor(labels))\nn_test = len(ds) // 5\ntrain_ds, test_ds = random_split(ds, [len(ds) - n_test, n_test])\ntrain_dl = DataLoader(train_ds, batch_size=64, shuffle=True)\ntest_dl = DataLoader(test_ds, batch_size=256)\n\nnet = nn.Sequential(nn.Linear(features.shape[1], 64), nn.ReLU(), nn.Linear(64, 2))\nopt = torch.optim.Adam(net.parameters(), lr=1e-3)\nloss_fn = nn.CrossEntropyLoss()\nfor epoch in range(10):\n    for xb, yb in train_dl:\n        opt.zero_grad()\n        loss_fn(net(xb), yb).backward()\n        opt.step()\n\ncorrect = 0\nwith torch.no_grad():\n    for xb, yb in test_dl:\n        correct += (net(xb).argmax(1) == yb).sum().item()\nprint(correct / n_test)\n",
+  "index_splits": [],
+  "expected": [
+   {
+    "cell": 0,
+    "line": 9,
+    "code": "PG001"
+   }
+  ]
+ },
+ {
+  "id": "g06_keras_two_sizes_on_test",
+  "tier": "core",
+  "category": "PG006",
+  "section": "G",
+  "rationale": "Two network sizes are compared with evaluate() on the same test set.",
+  "filename": "g06_keras_two_sizes_on_test.py",
+  "source": "import numpy as np\nfrom sklearn.model_selection import train_test_split\nfrom tensorflow import keras\n\n\ndef build(units):\n    m = keras.Sequential([\n        keras.layers.Dense(units, activation=\"relu\"),\n        keras.layers.Dense(10, activation=\"softmax\"),\n    ])\n    m.compile(optimizer=\"adam\", loss=\"sparse_categorical_crossentropy\", metrics=[\"accuracy\"])\n    return m\n\n\nX, y = np.load(\"mnist_x.npy\") / 255.0, np.load(\"mnist_y.npy\")\nX_train, X_test, y_train, y_test = train_test_split(X, y, test_size=10000, random_state=0)\n\nsmall = build(32)\nsmall.fit(X_train, y_train, epochs=5)\nbig = build(512)\nbig.fit(X_train, y_train, epochs=5)\n\n_, small_acc = small.evaluate(X_test, y_test)\n_, big_acc = big.evaluate(X_test, y_test)\nprint(\"use big\" if big_acc > small_acc else \"use small\")\n",
+  "index_splits": [],
+  "expected": [
+   {
+    "cell": 0,
+    "line": 24,
+    "code": "PG006"
+   }
+  ]
+ },
+ {
+  "id": "g07_xgb_native_watchlist_only",
+  "tier": "core",
+  "category": "clean",
+  "section": "G",
+  "rationale": "The test DMatrix is only logged; there is no early stopping.",
+  "filename": "g07_xgb_native_watchlist_only.py",
+  "source": "import pandas as pd\nimport xgboost as xgb\nfrom sklearn.metrics import mean_squared_error\nfrom sklearn.model_selection import train_test_split\n\nhomes = pd.read_csv(\"homes.csv\")\nX = homes[[\"sqft\", \"beds\", \"baths\", \"lat\", \"lon\"]]\ny = homes[\"price\"]\nX_train, X_test, y_train, y_test = train_test_split(X, y, random_state=0)\n\ndtr = xgb.DMatrix(X_train, label=y_train)\ndte = xgb.DMatrix(X_test, label=y_test)\nhistory = {}\nbooster = xgb.train(\n    {\"objective\": \"reg:squarederror\", \"eta\": 0.1},\n    dtr,\n    num_boost_round=300,\n    evals=[(dtr, \"train\"), (dte, \"test\")],\n    evals_result=history,\n    verbose_eval=50,\n)\nprint(mean_squared_error(y_test, booster.predict(dte)))\n",
+  "index_splits": [],
+  "expected": []
+ },
+ {
+  "id": "g08_normalization_adapted_to_train",
+  "tier": "core",
+  "category": "clean",
+  "section": "G",
+  "rationale": "The Normalization layer is adapted to the training rows and one network is evaluated once.",
+  "filename": "g08_normalization_adapted_to_train.py",
+  "source": "import pandas as pd\nfrom sklearn.model_selection import train_test_split\nfrom tensorflow.keras import Sequential\nfrom tensorflow.keras.layers import Dense, Normalization\n\nmpg = pd.read_csv(\"auto_mpg.csv\").dropna()\nX = mpg[[\"cylinders\", \"horsepower\", \"weight\"]].to_numpy(\"float32\")\ny = mpg[\"mpg\"].to_numpy(\"float32\")\nX_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=0)\n\nnorm = Normalization()\nnorm.adapt(X_train)\nmodel = Sequential([norm, Dense(64, activation=\"relu\"), Dense(1)])\nmodel.compile(optimizer=\"adam\", loss=\"mae\")\nmodel.fit(X_train, y_train, epochs=100, validation_split=0.2, verbose=0)\nprint(\"test MAE\", model.evaluate(X_test, y_test, verbose=0))\n",
+  "index_splits": [],
+  "expected": []
+ },
+ {
+  "id": "g09_polars_fill_inside_partition",
+  "tier": "core",
+  "category": "clean",
+  "section": "G",
+  "rationale": "The Polars mean is taken inside the training partition after the split.",
+  "filename": "g09_polars_fill_inside_partition.py",
+  "source": "import polars as pl\nfrom sklearn.linear_model import LogisticRegression\nfrom sklearn.model_selection import train_test_split\n\nships = pl.read_csv(\"ships.csv\")\ntrain, test = train_test_split(ships, test_size=0.2, random_state=0)\n\ntypical_age = train[\"age\"].mean()\ntrain = train.with_columns(pl.col(\"age\").fill_null(pl.col(\"age\").mean()))\ntest = test.with_columns(pl.col(\"age\").fill_null(typical_age))\n\ncols = [\"age\", \"tonnage\", \"crew\"]\nclf = LogisticRegression(max_iter=1000)\nclf.fit(train.select(cols).to_numpy(), train[\"lost\"].to_numpy())\nprint(clf.score(test.select(cols).to_numpy(), test[\"lost\"].to_numpy()))\n",
+  "index_splits": [],
+  "expected": []
+ },
+ {
+  "id": "g10_torch_random_split_batchnorm",
+  "tier": "core",
+  "category": "clean",
+  "section": "G",
+  "rationale": "random_split comes first and only batch-wise layers and test accuracy take averages.",
+  "filename": "g10_torch_random_split_batchnorm.py",
+  "source": "import torch\nimport torch.nn as nn\nfrom torch.utils.data import DataLoader, TensorDataset, random_split\n\nblob = torch.load(\"windows.pt\")\ndataset = TensorDataset(blob[\"x\"].float(), blob[\"y\"].long())\nn_val = int(0.2 * len(dataset))\nfit_set, held_out = random_split(dataset, [len(dataset) - n_val, n_val])\nloader = DataLoader(fit_set, batch_size=128, shuffle=True)\n\nmodel = nn.Sequential(nn.Linear(40, 64), nn.BatchNorm1d(64), nn.ReLU(), nn.Linear(64, 5))\noptim = torch.optim.SGD(model.parameters(), lr=0.01, momentum=0.9)\ncriterion = nn.CrossEntropyLoss()\nfor epoch in range(20):\n    model.train()\n    for xb, yb in loader:\n        optim.zero_grad()\n        loss = criterion(model(xb), yb)\n        loss.backward()\n        optim.step()\n\nmodel.eval()\nxh, yh = next(iter(DataLoader(held_out, batch_size=n_val)))\nwith torch.no_grad():\n    acc = (model(xh).argmax(dim=1) == yh).float().mean()\nprint(\"held-out accuracy\", acc.item())\n",
+  "index_splits": [],
+  "expected": []
+ },
+ {
+  "id": "g11_xgb_early_stop_on_validation",
+  "tier": "core",
+  "category": "clean",
+  "section": "G",
+  "rationale": "Early stopping watches a validation part cut from the training rows; the test part is scored once.",
+  "filename": "g11_xgb_early_stop_on_validation.py",
+  "source": "import pandas as pd\nimport xgboost as xgb\nfrom sklearn.metrics import log_loss\nfrom sklearn.model_selection import train_test_split\n\nctr = pd.read_csv(\"ctr.csv\")\ny = ctr[\"click\"]\nX = ctr.drop(columns=[\"click\"])\nX_rest, X_test, y_rest, y_test = train_test_split(X, y, test_size=0.2, random_state=0)\nX_fit, X_val, y_fit, y_val = train_test_split(X_rest, y_rest, test_size=0.2, random_state=0)\n\nd_fit = xgb.DMatrix(X_fit, label=y_fit)\nd_val = xgb.DMatrix(X_val, label=y_val)\nd_test = xgb.DMatrix(X_test)\nconf = {\"objective\": \"binary:logistic\", \"max_depth\": 5}\nbst = xgb.train(conf, d_fit, 2000, evals=[(d_val, \"val\")], early_stopping_rounds=30)\nprint(\"test logloss\", log_loss(y_test, bst.predict(d_test)))\n",
+  "index_splits": [],
+  "expected": []
+ },
+ {
+  "id": "g12_tokenizer_on_train_texts",
+  "tier": "core",
+  "category": "clean",
+  "section": "G",
+  "rationale": "The tokenizer sees training texts only, and one network is evaluated on both parts.",
+  "filename": "g12_tokenizer_on_train_texts.py",
+  "source": "import pandas as pd\nfrom sklearn.model_selection import train_test_split\nfrom tensorflow import keras\nfrom tensorflow.keras.preprocessing.sequence import pad_sequences\nfrom tensorflow.keras.preprocessing.text import Tokenizer\n\ntweets = pd.read_csv(\"tweets.csv\")\ntxt_train, txt_test, y_train, y_test = train_test_split(tweets[\"text\"], tweets[\"toxic\"], random_state=0)\n\ntokenizer = Tokenizer(num_words=5000)\ntokenizer.fit_on_texts(txt_train)\nseq_train = pad_sequences(tokenizer.texts_to_sequences(txt_train), maxlen=60)\nseq_test = pad_sequences(tokenizer.texts_to_sequences(txt_test), maxlen=60)\n\nlstm = keras.Sequential([\n    keras.layers.Embedding(5000, 16),\n    keras.layers.LSTM(32),\n    keras.layers.Dense(1, activation=\"sigmoid\"),\n])\nlstm.compile(\"adam\", \"binary_crossentropy\", metrics=[\"accuracy\"])\nlstm.fit(seq_train, y_train, epochs=3, batch_size=64)\nprint(\"train\", lstm.evaluate(seq_train, y_train, verbose=0))\nprint(\"test\", lstm.evaluate(seq_test, y_test, verbose=0))\n",
+  "index_splits": [],
+  "expected": []
+ }
+]

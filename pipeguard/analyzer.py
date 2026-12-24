@@ -51,6 +51,9 @@ LEGACY_MODULES = {
     "sklearn.cross_validation": "sklearn.model_selection",
     "sklearn.grid_search": "sklearn.model_selection",
 }
+NUMPY_STATISTICS = {
+    "amax", "amin", "average", "max", "mean", "median", "min", "percentile", "quantile", "std", "var",
+}
 # Methods that call a function on a frame, its columns or its groups.
 FRAME_CALLBACKS = {"apply", "transform", "agg", "aggregate"}
 CV_FUNCTIONS = {"cross_val_score", "cross_validate", "cross_val_predict"}
@@ -919,6 +922,10 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
                 result = self.statistic(node, f"{member}()", source, parts)
                 if result is not None:
                     return result
+        if package == "numpy" and member.removeprefix("nan") in NUMPY_STATISTICS:
+            result = self.numpy_statistic(node, member, args, keywords, parts)
+            if result is not None:
+                return result
         if package.split(".")[0] == "category_encoders" and member[:1].isupper():
             return self.value(preprocessor=True)
         if owner and method == "append" and len(args) == 1 and not keywords.get("axis"):
@@ -1121,6 +1128,18 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
                     and function.value in AGGREGATE_STATISTICS):
                 return f'.{method}("{function.value}")'
         return None
+
+    def numpy_statistic(self, node, member, args, keywords, parts):
+        """np.mean(X), like X.mean(), unless it reduces each row or a literal."""
+        source = args[0] if args else keywords.get("a")
+        axis = keywords.get("axis")
+        position = 2 if member.removeprefix("nan") in ("percentile", "quantile") else 1
+        if axis is None and len(args) > position:
+            axis = args[position]
+        if source is None or source.constant or source.items or (
+                axis is not None and axis.constant in ((1,), (-1,))):
+            return None
+        return self.statistic(node, f"np.{member}()", source, parts)
 
     def read(self, node, parts):
         path = node.args[0] if node.args else next(

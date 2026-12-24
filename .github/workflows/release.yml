@@ -53,7 +53,7 @@ jobs:
           cd "$RUNNER_TEMP"
           [ "$(wheel/bin/pipeguard --version)" = "pipeguard ${TAG#v}" ]
           wheel/bin/python -I -m unittest discover -s "$GITHUB_WORKSPACE/tests"
-          for corpus in cases cases_v2 cases_v3; do
+          for corpus in cases cases_v2 cases_v3 cases_v4; do
             wheel/bin/python -I "$GITHUB_WORKSPACE/benchmarks/run.py" \
               --corpus "$GITHUB_WORKSPACE/benchmarks/$corpus.json" --check
           done

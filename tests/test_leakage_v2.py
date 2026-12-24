@@ -260,6 +260,25 @@ class SuppressionTests(unittest.TestCase):
         self.assertEqual(self.run_main(source, "--ignore", "PG6")[0], 2)
 
 
+class NumpyStatisticTests(unittest.TestCase):
+    def codes(self, expression):
+        return {code for _, code in findings(
+            "import numpy as np\nfrom sklearn.model_selection import train_test_split\n"
+            f"X = {expression}\ntrain, test = train_test_split(X)\n")}
+
+    def test_statistics_over_all_rows(self):
+        for expression in ("(X - np.mean(X, axis=0)) / np.std(X, axis=0)",
+                           "X.fillna(np.nanmedian(X))", "np.where(X > np.percentile(X, 99), 0, X)"):
+            with self.subTest(expression):
+                self.assertEqual(self.codes(expression), {"PG003"})
+
+    def test_values_within_a_row_or_a_literal_are_clean(self):
+        for expression in ("X / np.max(X, axis=1)", "X / np.mean(X, 1)", "X / np.max([1, 255])",
+                           "X / np.percentile(X, 50, 1)"):
+            with self.subTest(expression):
+                self.assertEqual(self.codes(expression), set())
+
+
 class NotebookTests(unittest.TestCase):
     def test_non_python_notebooks_are_skipped(self):
         notebook = json.dumps({
