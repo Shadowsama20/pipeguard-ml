@@ -9,6 +9,8 @@ import re
 import tokenize
 import warnings
 
+from .splits import FOLD_SPLITTERS, ManualSplits
+
 
 PREPROCESSOR_MODULES = {
     "compose", "decomposition", "feature_extraction", "feature_selection", "impute",
@@ -279,7 +281,7 @@ class Project:
         return module
 
 
-class Analyzer(ast.NodeVisitor):
+class Analyzer(ManualSplits, ast.NodeVisitor):
     def __init__(self, index_splits=(), *, project=None, path=None):
         self.project = project or Project(index_splits)
         # Imported modules report findings at their own path; the scanned file uses "".
@@ -318,6 +320,7 @@ class Analyzer(ast.NodeVisitor):
         self.deferred: list[Function] = []
         self.mutated: dict[int, Value] = {}
         self.pending_splits: dict[int, Value] = {}
+        self.init_splits()
 
     def visit_Module(self, node):
         # Only directly declared module-level functions are eligible; nested
@@ -490,15 +493,20 @@ class Analyzer(ast.NodeVisitor):
         self.expression(node)
 
     def visit_For(self, node):
+        depth = self.loop_depth
         self.loop_depth += 1
+        self.enter_loop(node)
         try:
             # Loop variables are not bound to the iterable: an element of a
             # sequence of splits would otherwise mix every partition.
             self.expression(node.test if isinstance(node, ast.While) else node.iter)
+            if self.bind_folds(node):
+                self.loop_depth = depth
             self.visit_block(node.body)
             self.visit_block(node.orelse)
         finally:
-            self.loop_depth -= 1
+            self.loop_depth = depth
+            self.leave_loop()
             if self.frames:
                 self.frames[-1].terminated = False  # the loop may not run
 
@@ -746,12 +754,14 @@ class Analyzer(ast.NodeVisitor):
                 index = node.slice.value
                 if -len(owner.items) <= index < len(owner.items):
                     return owner.items[index]
-            result = self.value((owner, self.expression(node.slice)))
+            index_value = self.expression(node.slice)
+            result = self.value((owner, index_value))
             kept = self.labels(node.slice)
             if kept is not None and isinstance(node.slice, (ast.List, ast.Tuple)):
                 result = self.without_columns(result, kept=kept)
             piece = self.positional_piece(node)
-            return replace(result, partitions=piece.partitions) if piece else result
+            result = replace(result, partitions=piece.partitions) if piece else result
+            return self.split_subscript(node, owner, index_value, result)
         if isinstance(node, (ast.List, ast.Tuple)):
             items = tuple(self.expression(element) for element in node.elts)
             return self.value(items, items=items)
@@ -820,11 +830,12 @@ class Analyzer(ast.NodeVisitor):
         if (isinstance(node.func, ast.Name) and node.func.id == "next" and not callee.qualified
                 and args and args[0].key in self.pending_splits):
             return self.split([self.pending_splits[args[0].key]])
-        if owner and method == "split" and owner.qualified in HOLDOUT_SPLITTERS:
+        if owner and method == "split" and owner.qualified in FOLD_SPLITTERS:
             source = args[0] if args else keywords.get("X")
             result = self.value(parts)
             if source is not None:
                 self.pending_splits[result.key] = source
+                self.note_folds(node, owner, result, source)
             return result
 
         package, _, member = qualified.rpartition(".")
@@ -871,7 +882,9 @@ class Analyzer(ast.NodeVisitor):
         if package.split(".")[0] == "imblearn" and member[:1].isupper():
             return self.value(parts, qualified=qualified)
         if package == "sklearn.model_selection":
-            if qualified in CV_SEARCHES or qualified in HOLDOUT_SPLITTERS:
+            if qualified in FOLD_SPLITTERS:
+                return self.splitter(node, qualified)
+            if qualified in CV_SEARCHES:
                 return self.value(qualified=qualified)
             if member in CV_FUNCTIONS:
                 features = args[1] if len(args) > 1 else keywords.get("X")
@@ -965,7 +978,7 @@ class Analyzer(ast.NodeVisitor):
             self.evaluate_model(node, owner, method, source, result)
         if owner and owner.pieces and method not in ROW_CHANGING:
             result = replace(result, pieces=owner.pieces)
-        return result
+        return self.split_call(node, owner, method, args, parts, result) if owner else result
 
     @staticmethod
     def keyword_is(node, name, expected):
@@ -1081,6 +1094,7 @@ class Analyzer(ast.NodeVisitor):
         return owner.key
 
     def train_model(self, node, owner, result, source, keywords, parts):
+        self.note_training((self.model_identity(node, owner), result.key), source, keywords, parts)
         if source is not None:
             pure_test = "test" in source.partitions and not source.partitions & {"train", "validation"}
             for group in self.groups:
@@ -1145,6 +1159,7 @@ class Analyzer(ast.NodeVisitor):
         return lineage
 
     def evaluate_metric(self, node, parts):
+        self.note_metric(parts)
         groups = set().union(*(self.held_out_groups(part) for part in parts))
         if not groups:
             return

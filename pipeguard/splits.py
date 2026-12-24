@@ -85,7 +85,10 @@ class ManualSplits:
         self.split_targets: set[int] = set()
         self.single_splitters: set[int] = set()
         self.fold_sources: dict[int, object] = {}
+        # The splitter and the data of each .split() result, also by its call node.
         self.fold_splits: dict[int, tuple] = {}
+        self.fold_calls: dict[int, int] = {}
+        self.fold_pairs: dict[tuple, object] = {}
         self.fold_groups: set[int] = set()
         # The data a fold's training part was selected from.
         self.fold_learned: dict[int, object] = {}
@@ -236,7 +239,8 @@ class ManualSplits:
     # Evidence from the first analysis
 
     def candidates_in(self, value):
-        return frozenset(self.split_candidates.keys() & value.lineage)
+        # A recognized split starts a new lineage; its parts still come from the source.
+        return frozenset(self.split_candidates.keys() & self.through_splits(value.lineage))
 
     def note_training(self, identities, source, keywords, parts):
         """Record which parts train a model; report what its features had learned."""
@@ -316,7 +320,7 @@ class ManualSplits:
                 if (plan.group, role) not in self.split_groups:
                     self.split_groups[plan.group, role] = len(self.groups)
                     self.groups.append(replace(
-                        group, roots=set(), train_roots=set(),
+                        group, roots=set(), train_roots=set(), events=[], test_fits=[],
                         validation=group.validation or plan.varying or role == "validation"))
                 position = self.split_groups[plan.group, role]
                 shared = self.groups[position]
@@ -408,3 +412,209 @@ class ManualSplits:
         splitter, source = self.fold_splits[key]
         single = splitter in self.single_splitters
         return self.fold_parts(splitter, source, single), single
+
+    def note_folds(self, node, owner, result, source):
+        self.fold_splits[result.key] = (owner.key, source)
+        self.fold_calls[id(node)] = result.key
+
+    def fold_parts(self, splitter, source, single):
+        key = (splitter, source.key if source is not None else None)
+        if key not in self.fold_pairs:
+            source = source if source is not None else self.value()
+            if single:
+                self.fold_pairs[key] = self.split([source])
+            else:
+                # What source learned is reported once a fold's rows train a model.
+                train, held_out = self.split([self.value()]).items
+                group = self.groups[-1]
+                group.sources |= source.lineage
+                group.validation = True
+                self.fold_groups.add(len(self.groups) - 1)
+                held_out = replace(held_out, partitions=frozenset({"validation"}))
+                self.fold_pairs[key] = self.value(items=(train, held_out))
+        return self.fold_pairs[key]
+
+    def enter_loop(self, node):
+        targets = getattr(node, "target", None)
+        self.loop_names.append({child.id for child in ast.walk(targets)
+                                if isinstance(child, ast.Name)} if targets else set())
+        self.loop_starts.append(self.value().key)
+
+    def leave_loop(self):
+        self.loop_names.pop()
+        self.loop_starts.pop()
+
+    def bind_folds(self, node):
+        """Bind the targets of a fold loop; True if the loop runs only once."""
+        if isinstance(node, ast.While):
+            return False
+        pair, single = self.fold_pair(node.iter)
+        if pair is None:
+            return False
+        if isinstance(node.target, (ast.Tuple, ast.List)) and len(node.target.elts) != 2:
+            return False
+        self.bind(node.target, pair)
+        return single
+
+
+# Deciding which candidates are parts of a split
+
+
+class Links:
+    """Union-find over hashable items."""
+
+    def __init__(self):
+        self.parent = {}
+
+    def find(self, item):
+        while self.parent.setdefault(item, item) != item:
+            item = self.parent[item]
+        return item
+
+    def join(self, first, second):
+        self.parent[self.find(first)] = self.find(second)
+
+
+def touching(first, second):
+    """Whether two segments of the same data are adjacent, so they share no rows."""
+    if first[0] != "slice":
+        return first[:2] == second[:2] and first != second
+    return ((first[2] is not None and first[2] == second[1])
+            or (second[2] is not None and second[2] == first[1]))
+
+
+def overlapping(first, second):
+    return first[0] == "slice" and (first[1] == second[1] or first[2] == second[2])
+
+
+def shape(segment):
+    """What a cut looks like without its position: X[:len(X)//2] and y[:len(y)//2]."""
+    return (segment[0], *(part is None or part is True for part in segment[1:]))
+
+
+def plan_splits(analyzer):
+    """Map the site of every slice that is part of a split to its role."""
+    candidates = analyzer.split_candidates
+    if len(candidates) < 2:
+        return {}
+    segments = defaultdict(set)
+    for candidate in candidates.values():
+        segments[candidate.base, candidate.segment[0]].add(candidate.segment)
+    members = Links()
+    for (base, _), found in segments.items():
+        ordered = list(found)
+        for position, first in enumerate(ordered):
+            for second in ordered[position + 1:]:
+                if touching(first, second):
+                    members.join((base, first), (base, second))
+    parts = defaultdict(set)
+    for candidate in candidates.values():
+        parts[members.find(candidate.id)].add(candidate.id)
+    parts = {member: ids for member, ids in parts.items() if len(ids) > 1}
+    if not parts:
+        return {}
+
+    def ids(keys):
+        found = {candidates[key].id for key in keys}
+        return {item for item in found if members.find(item) in parts}
+
+    # Data divided in the same way and used in one call shares its held-out rows.
+    groups, partners = Links(), defaultdict(set)
+    for inputs in analyzer.split_calls:
+        inputs = [found for found in map(ids, inputs) if found]
+        for position, first in enumerate(inputs):
+            for second in inputs[position + 1:]:
+                for one in first:
+                    for two in second:
+                        if one[1] == two[1] or (len(first) == len(second) == 1
+                                                and shape(one[1]) == shape(two[1])):
+                            groups.join(members.find(one), members.find(two))
+                            if one[0] != two[0]:
+                                partners[members.find(one)].add(members.find(two))
+                                partners[members.find(two)].add(members.find(one))
+
+    trained, held, seen = defaultdict(set), defaultdict(set), defaultdict(set)
+    everything = set().union(*(ids(event[0]) for event in analyzer.split_events
+                               if event[0] is not None), *map(ids, analyzer.trained_parts.values()))
+    for training, evaluated, kind in analyzer.split_events:
+        evaluated = ids(evaluated)
+        training = ids(training) if training is not None else everything - evaluated
+        for item in evaluated:
+            seen[item].add(kind)
+        for item in evaluated - training:
+            member = members.find(item)
+            sources = {other for other in training if members.find(other) == member}
+            if not sources or any(overlapping(other[1], item[1]) for other in sources):
+                continue
+            # A prediction alone may be a submission for unlabelled rows. It evaluates
+            # when the program also holds the target of the rows predicted.
+            if kind == "predict" and not partners[member]:
+                continue
+            trained[member] |= sources
+            held[member].add(item)
+
+    confirmed = {groups.find(member) for member in trained}
+    plan, numbers = {}, {}
+    for member, items in parts.items():
+        group = groups.find(member)
+        first = next(iter(items))[1]
+        sampled = next((c for c in candidates.values()
+                        if c.id in items and c.segment[0] == "sample"), None)
+        sources = trained.get(member) or (
+            {item for item in items & everything} if group in confirmed else set())
+        roles, held_only = {}, False
+        if sources:
+            both = sources & held[member]
+            if both and len(sources) > 1:
+                # Two-fold validation by hand: either part can be called the training part.
+                sources = {min(sources, key=lambda item: (item[1][1] is not None, item[1][2] is not True))}
+            for item in items - sources:
+                if not any(overlapping(item[1], other[1]) for other in sources):
+                    roles[item] = "test"
+        elif sampled is not None:
+            sources = {item for item in items
+                       if item[1][2] is (sampled.sampled_role == "train")}
+            roles = {item: "test" for item in items - sources}
+        elif first[0] == "slice" and sum(bool(seen[item] - {"predict"}) for item in items) > 1:
+            held_only = True  # possibly a held-out part divided into validation and test
+            roles = {item: "test" for item in items}
+        if not roles:
+            continue
+        ends = {item for item in roles if item[1][0] != "slice" or None in item[1][1:]}
+        for item in roles:
+            monitored = seen[item] == {"monitor"}
+            middle = bool(ends) and item not in ends
+            opening = held_only and item[1][1] is None
+            if monitored or middle or opening:
+                roles[item] = "validation"
+        roles.update({item: "train" for item in sources})
+        varying = any(c.varying for c in candidates.values() if c.id in items)
+        for candidate in candidates.values():
+            if candidate.id in roles:
+                plan[candidate.site] = Part(
+                    numbers.setdefault(member, len(numbers)),
+                    numbers.setdefault(("group", group), len(numbers)),
+                    roles[candidate.id], (), varying, held_only)
+    held_roles = defaultdict(set)
+    for part in plan.values():
+        if part.role != "train":
+            held_roles[part.group].add(part.role)
+    return {site: replace(part, held_roles=tuple(sorted(held_roles[part.group])))
+            for site, part in plan.items()}
+
+
+def resolve_splits(analyzer, cells):
+    """Analyze the cells again if the first analysis shows splits written by hand."""
+    plan = plan_splits(analyzer)
+    if not plan:
+        return analyzer
+    second = type(analyzer)(analyzer.index_splits, path=analyzer.path)
+    second.split_plan = plan
+    try:
+        for cell, tree in cells:
+            second.cell = cell
+            second.visit(tree)
+        second.finish()
+    except RecursionError:
+        return analyzer
+    return second

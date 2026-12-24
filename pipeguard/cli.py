@@ -9,6 +9,7 @@ import sys
 import tokenize
 
 from .analyzer import RULE_CODE, Analyzer, parse, suppressions
+from .splits import resolve_splits
 
 
 SUFFIXES = {".py", ".ipynb"}
@@ -103,6 +104,7 @@ def scan(path, index_splits=()):
     analyzer = Analyzer(index_splits, path=path)
     errors = []
     ignored = {}
+    cells = []
     complete = True
     try:
         for cell, source in sources(path):
@@ -125,6 +127,7 @@ def scan(path, index_splits=()):
                 continue
             try:
                 analyzer.visit(tree)
+                cells.append((cell, tree))
             except RecursionError:
                 # An interrupted visit can leave scope state inconsistent, so
                 # keep earlier findings but stop analyzing this file.
@@ -136,6 +139,7 @@ def scan(path, index_splits=()):
         complete = False
     if complete:
         analyzer.finish()
+        analyzer = resolve_splits(analyzer, cells)
     def suppressed(diagnostic):
         # Findings in imported modules follow the comments in those modules.
         lines = (analyzer.project.suppressions.get(diagnostic.path, {})
