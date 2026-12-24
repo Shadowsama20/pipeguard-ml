@@ -341,6 +341,7 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
         self.loop_depth = 0
         # Loop variables standing for one record, such as one image, of the data built.
         self.elements: frozenset[int] = frozenset()
+        self.row_numbers: set[int] = set()  # i in "for i in range(len(X))"
         self.frame_lists: set[ast.AST] = set()
         self.next_key = self.project.keys
         self.module_bindings = self.bindings
@@ -839,6 +840,9 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
             index = self.expression(node.slice)
             result = self.value((owner, index))
             self.project.flow.owners[result.key] = owner.key
+            row = (index.items[0] if index.items else index).key
+            if row in self.elements & self.row_numbers:
+                self.elements |= {result.key}  # X[i], X.iloc[i] or X[i, :]
             self.select(result, owner, index)
             kept = self.labels(node.slice)
             if kept is not None and isinstance(node.slice, (ast.List, ast.Tuple)):
@@ -1125,8 +1129,12 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
                    or isinstance(part, ast.Name) and self.opener(part) == "groupby"
                    for part in parts):
                 continue
-            found |= {self.name(name.id).key for name in ast.walk(loop.target)
-                      if isinstance(name, ast.Name)}
+            targets = {self.name(name.id).key for name in ast.walk(loop.target)
+                       if isinstance(name, ast.Name)}
+            self.row_numbers -= targets
+            if isinstance(loop.target, ast.Name) and ast.unparse(loop.iter).startswith("range(len("):
+                self.row_numbers |= targets
+            found |= targets
         return found
 
     def one_element(self, source):

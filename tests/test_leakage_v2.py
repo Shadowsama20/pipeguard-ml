@@ -311,6 +311,8 @@ class RecordStatisticTests(unittest.TestCase):
             "X = np.zeros((len(paths), 2))\n"
             "for i, path in enumerate(paths):\n    X[i] = features(cv2.imread(path))\n",
             "X['m'] = X['scores'].apply(lambda s: np.mean(s))\n",
+            "F = np.zeros(len(X))\nfor i in range(len(X)):\n    F[i] = np.mean(X[i, :])\nX = F\n",
+            "X = np.array([X.iloc[i].max() for i in range(len(X))])\n",
         ):
             with self.subTest(source):
                 self.assertEqual(self.codes(source), set())
@@ -329,6 +331,8 @@ class RecordStatisticTests(unittest.TestCase):
             "for f in (X, other):\n    X['a'] = f['a'].fillna(f['a'].mean())\n",
             "X['m'] = X.groupby('city')['price'].apply(lambda s: s / s.mean())\n",
             "X = X.apply(lambda c: c.fillna(c.mean()))\n",
+            "for i in range(len(names)):\n    X[names[i]] = standardize(X[names[i]])\n",
+            "for i in range(X.shape[1]):\n    X[:, i] = standardize(X[:, i])\n",
         ):
             with self.subTest(source):
                 self.assertEqual(self.codes(source), {"PG003"})
