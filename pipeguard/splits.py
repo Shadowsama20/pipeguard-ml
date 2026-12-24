@@ -1,0 +1,410 @@
+"""Splits written by hand: slices, masks, sample and drop, index arrays and fold loops.
+
+`X[:n]` and `X[n:]` are only a train and test split if one part trains a model and the
+other evaluates it, which is known after both were created. The file is therefore
+analyzed once to collect that evidence (`note_*`), `plan_splits` decides which slices
+are parts of a split, and `resolve_splits` analyzes the file again with those slices
+returning train and test partitions. Files without such a split are analyzed once.
+"""
+
+import ast
+from collections import defaultdict
+from dataclasses import dataclass, replace
+
+
+# Splitters that yield several (train, test) index pairs from .split().
+FOLD_SPLITTERS = {
+    f"sklearn.model_selection.{name}"
+    for name in (
+        "KFold", "StratifiedKFold", "GroupKFold", "StratifiedGroupKFold", "RepeatedKFold",
+        "RepeatedStratifiedKFold", "TimeSeriesSplit", "LeaveOneOut", "LeavePOut",
+        "LeaveOneGroupOut", "LeavePGroupsOut", "PredefinedSplit", "ShuffleSplit",
+        "StratifiedShuffleSplit", "GroupShuffleSplit",
+    )
+}
+# Wrappers around an iterable that yield its elements unchanged.
+TRANSPARENT = {"iter", "list", "tuple", "tqdm", "tqdm_notebook", "track"}
+PREDICTIONS = {"predict", "predict_proba", "predict_log_proba", "decision_function"}
+EVALUATIONS = {"score", "evaluate"}
+MONITORS = {"eval_set", "validation_data"}
+# Comparisons that select the rows another comparison rejects.
+OPPOSITES = {ast.GtE: ast.Lt, ast.LtE: ast.Gt, ast.NotEq: ast.Eq}
+
+
+@dataclass(frozen=True)
+class Candidate:
+    """An expression that may be one part of a manual split."""
+    site: tuple
+    # Parts of the same data with the same way of cutting it.
+    base: tuple
+    # ("slice", lower, upper), ("mask", mask, kept) or ("sample", key, kept).
+    segment: tuple
+    # The data or the cut changes between iterations of a surrounding loop.
+    varying: bool = False
+    # For sample and drop, what the code says about the sampled part's role.
+    sampled_role: str = ""
+
+    @property
+    def id(self):
+        return self.base, self.segment
+
+
+@dataclass(frozen=True)
+class Part:
+    """The decided role of a candidate: "train", "validation" or "test"."""
+    member: int
+    group: int
+    role: str
+    held_roles: tuple
+    varying: bool
+    # A validation and test part without a training part: valid only when the data
+    # they divide is itself held out.
+    held_only: bool = False
+
+
+class ManualSplits:
+    """Analyzer methods for hand-written splits."""
+
+    def init_splits(self):
+        self.split_plan: dict[tuple, Part] = {}
+        self.split_candidates: dict[int, Candidate] = {}
+        # Candidates that trained each model, and that each prediction was made on.
+        self.trained_parts: dict[int, frozenset] = {}
+        self.predicted_parts: dict[int, tuple] = {}
+        # (training candidates or None if unknown, evaluated candidates, kind)
+        self.split_events: list[tuple] = []
+        # Candidates per argument of one call: X[:n] and y[:n] belong together.
+        self.split_calls: list[tuple] = []
+        # Values created for the parts and groups of the plan.
+        self.split_parts: dict[tuple, object] = {}
+        self.split_groups: dict[tuple, int] = {}
+        # Values equal to a split's root, usable as an index array.
+        self.index_roots: dict[int, int] = {}
+        # Keys of target encoder fits kept in a part's lineage until it is known
+        # whether the encoded column is a feature.
+        self.split_targets: set[int] = set()
+        self.single_splitters: set[int] = set()
+        self.fold_sources: dict[int, object] = {}
+        self.fold_splits: dict[int, tuple] = {}
+        self.fold_groups: set[int] = set()
+        # The data a fold's training part was selected from.
+        self.fold_learned: dict[int, object] = {}
+        self.loop_starts: list[int] = []
+        self.loop_names: list[set] = []
+
+    # Identifying expressions
+
+    def split_site(self, node):
+        """A position, with the calls leading to it, that is stable between analyses."""
+        return (self.context_file(), self.cell, node.lineno, node.col_offset,
+                node.end_lineno, node.end_col_offset,
+                tuple((f.call_site.path, f.call_site.cell, f.call_site.line, f.call_site.column)
+                      for f in self.frames))
+
+    def signature(self, node):
+        """Equal for two expressions that read the same variables the same way."""
+        names = {child.id for child in ast.walk(node) if isinstance(child, ast.Name)}
+        return ast.dump(node), tuple((name, self.name(name).key) for name in sorted(names))
+
+    def varies(self, *signatures):
+        if not self.loop_starts:
+            return False
+        targets = set().union(*self.loop_names)
+        return any(key > self.loop_starts[0] or name in targets
+                   for _, names in signatures for name, key in names)
+
+    @staticmethod
+    def row_selector(node):
+        """The data and the row index of df[i], df.iloc[i] or df.loc[i, columns]."""
+        base, index = node.value, node.slice
+        if isinstance(base, ast.Attribute) and base.attr in ("iloc", "loc"):
+            base = base.value
+        if isinstance(index, ast.Tuple) and index.elts:
+            index = index.elts[0]
+        return base, index
+
+    def slice_segment(self, base, index):
+        if index.step is not None:
+            return None
+        bounds = []
+        ends = {ast.dump(end) for end in (
+            ast.Call(ast.Name("len", ast.Load()), [base], []),
+            ast.Subscript(ast.Attribute(base, "shape", ast.Load()), ast.Constant(0), ast.Load()),
+        )}
+        for bound, whole in ((index.lower, {ast.dump(ast.Constant(0))}), (index.upper, ends)):
+            open_ended = bound is None or ast.dump(bound) in whole
+            bounds.append(None if open_ended else self.signature(bound))
+        return None if bounds == [None, None] else ("slice", *bounds)
+
+    def mask_segment(self, index):
+        kept = True
+        while True:
+            if isinstance(index, ast.UnaryOp) and isinstance(index.op, (ast.Invert, ast.Not)):
+                index, kept = index.operand, not kept
+            elif (isinstance(index, ast.Call) and isinstance(index.func, ast.Attribute)
+                    and index.func.attr in ("logical_not", "invert") and len(index.args) == 1):
+                index, kept = index.args[0], not kept
+            else:
+                break
+        if isinstance(index, ast.Compare) and len(index.ops) == 1 and type(index.ops[0]) in OPPOSITES:
+            index = ast.Compare(index.left, [OPPOSITES[type(index.ops[0])]()], index.comparators)
+            kept = not kept
+        if not isinstance(index, (ast.Name, ast.Attribute, ast.Compare, ast.Call, ast.BinOp,
+                                  ast.Subscript)):
+            return None
+        return "mask", self.signature(index), kept
+
+    # Subscripts and calls that create parts
+
+    def split_subscript(self, node, owner, index, result):
+        """The value of a subscript, as a part of a split if it is one."""
+        base, selector = self.row_selector(node)
+        first = index.items[0] if isinstance(node.slice, ast.Tuple) and index.items else index
+        selected = self.select_rows(owner, first)
+        if selected is not None:
+            return selected
+        if self.split_plan:
+            part = self.planned_part(node, owner)
+            return part if part is not None else result
+        if "with_test" in owner.partitions or any(piece.partitions for piece in owner.pieces):
+            return result  # concatenated files are handled by position
+        source = base.id if isinstance(base, ast.Name) else None
+        if isinstance(selector, ast.Slice):
+            segment = self.slice_segment(base, selector)
+        else:
+            sample = self.sampled_from(base, first, selector)
+            if sample is not None:
+                self.note_rest(node, sample, result)
+                return result
+            segment = self.mask_segment(selector)
+        if segment is not None and source != "self":
+            signature = self.signature(base)
+            cuts = [part for part in segment[1:] if isinstance(part, tuple)]
+            self.split_candidates[result.key] = Candidate(
+                self.split_site(node), signature, segment, self.varies(signature, *cuts))
+        return result
+
+    def split_call(self, node, owner, method, args, parts, result):
+        """Hook for method calls: df.sample, df.drop(part.index), and evaluations."""
+        if method in EVALUATIONS or method in PREDICTIONS:
+            self.note_evaluation(node, owner, method, parts, result)
+        if method == "sample" and not (self.keyword_is(node, "replace", True)
+                                       or self.keyword_above(node, "frac", 0.999)):
+            if self.split_plan:
+                return self.planned_part(node, owner) or result
+            fraction = next((kw.value.value for kw in node.keywords if kw.arg == "frac"
+                             and isinstance(kw.value, ast.Constant)), None)
+            base = self.signature(node.func.value)
+            self.split_candidates[result.key] = Candidate(
+                self.split_site(node), base, ("sample", result.key, True), self.varies(base),
+                "test" if isinstance(fraction, float) and fraction < 0.5 else "train")
+        elif method == "drop" and args and not self.keyword_in(node, "axis", (1, "columns")):
+            if self.split_plan:
+                part = self.planned_part(node, owner)
+            else:
+                sample = self.sampled_from(node.func.value, args[0], node.args[0])
+                part = result if sample is not None else None
+                if sample is not None:
+                    self.note_rest(node, sample, result)
+            if part is not None:
+                if self.keyword_is(node, "inplace", True):
+                    self.bind(node.func.value, part)
+                return part
+        return result
+
+    def sampled_from(self, base, value, selector):
+        """The earlier sample of base whose rows an expression with sample.index names."""
+        if not any(isinstance(child, ast.Attribute) and child.attr == "index"
+                   and isinstance(child.value, ast.Name) for child in ast.walk(selector)):
+            return None
+        if not isinstance(selector, ast.Attribute) and not (
+                isinstance(selector, ast.UnaryOp) and isinstance(selector.op, ast.Invert)
+                and isinstance(selector.operand, ast.Call)
+                and isinstance(selector.operand.func, ast.Attribute)
+                and selector.operand.func.attr == "isin"):
+            return None
+        base = self.signature(base)
+        return next((candidate for key in sorted(value.lineage, reverse=True)
+                     if (candidate := self.split_candidates.get(key)) is not None
+                     and candidate.segment[0] == "sample" and candidate.segment[2]
+                     and candidate.base == base), None)
+
+    def note_rest(self, node, sample, result):
+        self.split_candidates[result.key] = replace(
+            sample, site=self.split_site(node), segment=(*sample.segment[:2], False))
+
+    # Evidence from the first analysis
+
+    def candidates_in(self, value):
+        return frozenset(self.split_candidates.keys() & value.lineage)
+
+    def note_training(self, identities, source, keywords, parts):
+        """Record which parts train a model; report what its features had learned."""
+        self.report_features(source)
+        if not self.split_candidates:
+            return
+        monitored = [keywords[name] for name in MONITORS & keywords.keys()]
+        inputs = [self.candidates_in(part) for part in parts
+                  if not any(part is value for value in monitored)]
+        trained = frozenset().union(*inputs)
+        for identity in identities:
+            self.trained_parts[identity] = trained
+        self.split_calls.append(tuple(inputs))
+        for value in monitored:
+            pairs = value.items or (value,)
+            for pair in pairs:
+                items = [self.candidates_in(item) for item in (pair.items or (pair,))]
+                self.split_calls.append(tuple(items))
+                self.split_events.append((trained, frozenset().union(*items), "monitor"))
+            if len(pairs) > 1:
+                self.split_calls.append(tuple(self.candidates_in(item) for item in pairs))
+
+    def note_evaluation(self, node, owner, method, parts, result):
+        if not self.split_candidates:
+            return
+        inputs = tuple(self.candidates_in(part) for part in parts)
+        evaluated = frozenset().union(*inputs)
+        trained = self.trained_parts.get(self.model_identity(node, owner))
+        if method in PREDICTIONS:
+            self.predicted_parts[result.key] = (trained, evaluated)
+            self.split_events.append((trained, evaluated, "predict"))
+        else:
+            self.split_calls.append(inputs)
+            self.split_events.append((trained, evaluated, "score"))
+
+    def note_metric(self, parts):
+        if not self.split_candidates:
+            return
+        inputs, models = [], []
+        for part in parts:
+            predictions = self.predicted_parts.keys() & part.lineage
+            if predictions:
+                # The value also descends from the model, and so from its training rows.
+                models.extend(self.predicted_parts[key] for key in predictions)
+                inputs.append(frozenset().union(*(self.predicted_parts[key][1] for key in predictions)))
+            else:
+                inputs.append(self.candidates_in(part))
+        self.split_calls.append(tuple(inputs))
+        for trained, _ in models:
+            self.split_events.append((trained, frozenset().union(*inputs), "score"))
+
+    # Parts in the second analysis
+
+    def without_targets(self, source):
+        """Split a value into one without target encoder fits, and the keys of those fits."""
+        keys = frozenset(key for key in source.lineage
+                         if self.fits.get(key) and self.fits[key] <= self.target_fits)
+        self.split_targets |= keys
+        return replace(source, lineage=source.lineage - keys), keys
+
+    def report_split(self, source):
+        """Report what source learned before this split; return its new parts and group."""
+        train, held_out = self.split([source]).items
+        del self.held_out[held_out.key]
+        return train, held_out, self.groups.pop()
+
+    def planned_part(self, node, owner):
+        plan = self.split_plan.get(self.split_site(node))
+        if plan is None or (plan.held_only and "test" not in owner.partitions):
+            return None
+        key = (plan.member, plan.role)
+        if key not in self.split_parts:
+            source, targets = self.without_targets(owner)
+            train, held_out, group = self.report_split(source)
+            part = train if plan.role == "train" else held_out
+            for role in plan.held_roles:
+                if (plan.group, role) not in self.split_groups:
+                    self.split_groups[plan.group, role] = len(self.groups)
+                    self.groups.append(replace(
+                        group, roots=set(), train_roots=set(),
+                        validation=group.validation or plan.varying or role == "validation"))
+                position = self.split_groups[plan.group, role]
+                shared = self.groups[position]
+                shared.sources |= group.sources
+                shared.excluded |= group.excluded
+                if plan.role == "train":
+                    shared.roots.add(part.key)
+                    shared.train_roots.add(part.key)
+                elif plan.role == role:
+                    shared.roots.add(part.key)
+                    self.held_out[part.key] = position
+            if plan.role == "validation":
+                part = replace(part, partitions=frozenset({"validation"}))
+            self.split_parts[key] = replace(part, lineage=part.lineage | targets)
+        part = self.split_parts[key]
+        result = self.value((part,))
+        self.index_roots[result.key] = part.key
+        return result
+
+    def select_rows(self, owner, index):
+        """X[train_index], where the index array is itself one part of a split."""
+        root = self.index_roots.get(index.key, index.key)
+        positions = [position for position, group in enumerate(self.groups) if root in group.roots]
+        if not positions or any(owner.lineage & self.groups[p].roots for p in positions):
+            return None
+        source, targets = self.without_targets(owner)
+        nested = bool(owner.partitions & {"train", "validation"})
+        for position in positions:
+            group = self.groups[position]
+            group.sources |= source.lineage
+            group.excluded |= bool(source.lineage & self.parameters)
+            group.validation |= nested
+        partitions = index.partitions
+        if nested and "test" in partitions:
+            partitions = partitions - {"test"} | {"validation"}
+        result = self.value((index,))
+        result = replace(result, partitions=partitions, lineage=result.lineage | targets)
+        if self.fold_groups.isdisjoint(positions):
+            self.report_split(source)
+        elif "train" in partitions:
+            self.fold_learned[result.key] = owner
+        return result
+
+    def report_features(self, source):
+        """Report findings that depend on a part being used as training features."""
+        if source is None:
+            return
+        for key in self.split_targets & source.lineage:
+            self.diagnostics.update(self.fits.get(key, ()))
+        for key in self.fold_learned.keys() & source.lineage:
+            learned = self.fold_learned[key]
+            self.check_cross_validation(learned)
+            for statistic in learned.statistics:
+                self.diagnostics.add(replace(
+                    statistic, code="PG004",
+                    message=statistic.message.removesuffix("before the split")
+                    + "before cross-validation. compute it inside each fold"))
+
+    # Fold loops
+
+    def splitter(self, node, qualified):
+        """A cross-validation splitter object."""
+        result = self.value(qualified=qualified)
+        count = next((kw.value for kw in node.keywords if kw.arg == "n_splits"),
+                     node.args[0] if node.args else None)
+        if (qualified.endswith("ShuffleSplit") and isinstance(count, ast.Constant)
+                and count.value == 1):
+            self.single_splitters.add(result.key)
+        # Before scikit-learn 0.18 the splitter was iterated directly.
+        self.fold_splits[result.key] = (result.key, None)
+        return result
+
+    def fold_pair(self, node):
+        """The (train, test) indices an iterable yields, and whether it yields one pair."""
+        if isinstance(node, ast.Call):
+            name = node.func.id if isinstance(node.func, ast.Name) else getattr(node.func, "attr", "")
+            if name == "enumerate" and node.args:
+                pair, single = self.fold_pair(node.args[0])
+                return pair and self.value(items=(self.value(), pair)), single
+            if name in TRANSPARENT and node.args:
+                return self.fold_pair(node.args[0])
+            key = self.fold_calls.get(id(node))
+        elif isinstance(node, ast.Name):
+            key = max(self.fold_splits.keys() & self.name(node.id).lineage, default=None)
+        else:
+            key = None
+        if key is None:
+            return None, False
+        splitter, source = self.fold_splits[key]
+        single = splitter in self.single_splitters
+        return self.fold_parts(splitter, source, single), single
