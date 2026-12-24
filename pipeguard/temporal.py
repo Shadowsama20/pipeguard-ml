@@ -146,6 +146,11 @@ class TemporalRules:
         return {key for key in markers if self.signals[key].column is None
                 or columns is not None and self.signals[key].column in columns}
 
+    def without_signals(self, value, labels):
+        """The value after its columns with these literal labels are dropped."""
+        return self.with_markers(value, self.keep_columns(
+            self.markers(value), Columns(frozenset(labels), True)))
+
     def update_names(self, values, markers):
         """An in-place change: give every variable holding one of the values new markers."""
         for name, binding in list(self.bindings.items()):
@@ -361,7 +366,7 @@ class TemporalRules:
                 frame = self.name(target.value.id)
                 columns = difference(Columns(frozenset(), True), self.columns(target.slice))
                 self.update_names([frame], self.keep_columns(self.markers(frame), columns))
-        self.generic_visit(node)
+        super().visit_Delete(node)
 
     def temporal_call(self, node, result):
         """Adjust the markers of a call's result, and check splits and model fits."""

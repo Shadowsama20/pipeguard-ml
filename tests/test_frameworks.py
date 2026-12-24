@@ -139,12 +139,18 @@ class BoosterTests(unittest.TestCase):
 
 class KerasTests(unittest.TestCase):
     def test_adapt_before_split(self):
-        self.assertEqual(findings(SPLIT, """\
+        adapted = """\
             import tensorflow as tf
             norm = tf.keras.layers.Normalization()
             norm.adapt(X)
             X_train, X_test, y_train, y_test = split(X, y)
-        """), {(4, "PG001")})
+        """
+        for use in ("model = tf.keras.Sequential([norm, tf.keras.layers.Dense(1)])",
+                    "X_train = norm(X_train)"):
+            with self.subTest(use):
+                self.assertEqual(findings(SPLIT, adapted + f"    {use}\n"), {(4, "PG001")})
+        # What an unused layer learned reaches nothing.
+        self.assertEqual(findings(SPLIT, adapted), set())
 
     def test_adapt_on_the_test_partition(self):
         self.assertEqual(findings(PARTS, """\
