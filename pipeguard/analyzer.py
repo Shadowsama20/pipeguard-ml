@@ -16,6 +16,7 @@ from .temporal import TemporalRules
 from .entities import SPLITTERS, GroupLeakage
 from .classes import ClassAnalysis, ProjectClass
 from .learned import CALIBRATION, Flow, LearnedMixin
+from .trainscore import TrainingScores
 
 
 PREPROCESSOR_MODULES = {
@@ -335,6 +336,7 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
         self.start_frameworks()
         self.temporal_setup()
         self.init_entities()
+        self.scores = TrainingScores(self, self.location)
 
     def visit_Module(self, node):
         # Only directly declared module-level functions are eligible; nested
@@ -521,6 +523,8 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
             # Loop variables are not bound to the iterable: an element of a
             # sequence of splits would otherwise mix every partition.
             self.expression(node.test if isinstance(node, ast.While) else node.iter)
+            if not isinstance(node, ast.While):
+                self.scores.iterate(node.target, node.iter)
             self.visit_block(node.body)
             self.visit_block(node.orelse)
         finally:
@@ -651,6 +655,7 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
         frame = Frame(function, self.location(node, "PG006", ""), self.loop_depth, bound,
                       number=next(self.next_key))
         self.called.add(function.node)
+        self.scores.followed.add(node)
         self.bindings = {**function.analyzer.module_bindings, **bound}
         self.cell = function.cell
         self.frames.append(frame)
@@ -713,6 +718,8 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
             self.bindings[target.id] = value
         elif isinstance(target, (ast.Tuple, ast.List)):
             matched = len(target.elts) == len(value.items)
+            if not matched:
+                self.scores.unpacked.add(value.key)
             for index, element in enumerate(target.elts):
                 self.bind(element, value.items[index] if matched else value)
         elif isinstance(target, (ast.Subscript, ast.Attribute)):
@@ -734,6 +741,7 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
                 self.mutated[original.key] = updated
                 if original.key in self.project.instances:
                     self.project.instances[updated.key] = self.project.instances[original.key]
+                self.scores.assigned(target, original, updated, value)
                 for name, binding in self.bindings.items():
                     if binding is original:
                         self.bindings[name] = updated
@@ -770,32 +778,32 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
 
     def expression(self, node):
         if isinstance(node, ast.Name):
-            return self.name(node.id)
+            return self.scores.observe(node, self.name(node.id))
         if isinstance(node, ast.Constant):
             return self.value(constant=(node.value,))
         if isinstance(node, ast.Attribute):
             owner = self.expression(node.value)
             result = self.instance_attribute(node, owner)
             if result is not None:
-                return result
+                return self.scores.observe(node, result)
             qualified = f"{owner.qualified}.{node.attr}" if owner.qualified else ""
             result = self.value((owner,), qualified=qualified)
             self.project.flow.attributes[result.key] = node.attr
             if owner.key in self.project.module_values:
                 self.project.aliases[result.key] = (self.project.module_values[owner.key], node.attr)
-            return self.temporal_attribute(node, result)
+            return self.scores.observe(node, self.temporal_attribute(node, result))
         if isinstance(node, ast.Call):
             result = self.call(node)
             self.note_entities(node, result)
-            return self.temporal_call(node, result)
+            return self.scores.observe(node, self.temporal_call(node, result))
         if isinstance(node, ast.Dict):
-            return self.dictionary(node, self.temporal_dict(node))
+            return self.scores.observe(node, self.dictionary(node, self.temporal_dict(node)))
         if isinstance(node, ast.Subscript):
             owner = self.expression(node.value)
             if isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, int):
                 index = node.slice.value
                 if -len(owner.items) <= index < len(owner.items):
-                    return owner.items[index]
+                    return self.scores.observe(node, owner.items[index])
             index = self.expression(node.slice)
             result = self.value((owner, index))
             self.select(result, owner, index)
@@ -803,11 +811,12 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
             if kept is not None and isinstance(node.slice, (ast.List, ast.Tuple)):
                 result = self.without_columns(result, kept=kept)
             result = self.temporal_subscript(node, owner, result)
+            self.scores.observe(node, result)
             piece = self.positional_piece(node)
             return replace(result, partitions=piece.partitions) if piece else result
         if isinstance(node, (ast.List, ast.Tuple)):
             items = tuple(self.expression(element) for element in node.elts)
-            return self.value(items, items=items)
+            return self.scores.observe(node, self.value(items, items=items))
         if isinstance(node, ast.NamedExpr):
             value = self.expression(node.value)
             self.bind(node.target, value)
@@ -818,10 +827,12 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
         if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
             self.loop_depth += 1
             try:
-                return self.value(self.expression(child) for child in ast.iter_child_nodes(node))
+                return self.scores.observe(
+                    node, self.value(self.expression(child) for child in ast.iter_child_nodes(node)))
             finally:
                 self.loop_depth -= 1
-        return self.value(self.expression(child) for child in ast.iter_child_nodes(node))
+        return self.scores.observe(
+            node, self.value(self.expression(child) for child in ast.iter_child_nodes(node)))
 
     def positional_piece(self, node):
         """Return the first or last concatenated piece selected by frame[:n] or frame[n:]."""
@@ -1338,6 +1349,7 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
                 self.project.budget = INLINE_BUDGET
                 self.cell = function.cell
                 self.analyze_body(function.node)
+        self.diagnostics.update(self.scores.finish())
         repeated, single = [], False
         for group in self.groups:
             if group.origin is not None and group.origin in self.called:
