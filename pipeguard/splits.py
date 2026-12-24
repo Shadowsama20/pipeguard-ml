@@ -352,6 +352,8 @@ class ManualSplits:
                 elif plan.role == role:
                     shared.roots.add(part.key)
                     self.held_out[part.key] = position
+                elif plan.role == "validation":
+                    shared.roots.add(part.key)  # disjoint from the test rows
             if plan.role == "validation":
                 part = replace(part, partitions=frozenset({"validation"}))
             self.split_parts[key] = replace(part, lineage=part.lineage | targets)
@@ -445,7 +447,8 @@ class ManualSplits:
         if key not in self.fold_pairs:
             source = source if source is not None else self.value()
             if single:
-                self.fold_pairs[key] = self.split([source])
+                # An encoded target in the frame is reported only if a model learns from it.
+                self.fold_pairs[key] = self.split([self.without_targets(source)[0]])
             else:
                 # What source learned is reported once a fold's rows train a model.
                 train, held_out = self.split([self.value()]).items
@@ -587,12 +590,12 @@ def plan_splits(analyzer):
             {item for item in items & everything} if group in confirmed else set())
         roles, held_only = {}, False
         if sources:
-            both = sources & held[member]
-            if both and len(sources) > 1:
-                # Two-fold validation by hand: either part can be called the training part.
-                sources = {min(sources, key=lambda item: (item[1][1] is not None, item[1][2] is not True))}
+            # A validation part may later train a second model or be added to the training
+            # rows. In two-fold validation by hand, either part can be the training part.
+            sources = sources - held[member] or {
+                min(sources, key=lambda item: (item[1][1] is not None, item[1][2] is not True))}
             for item in items - sources:
-                if not any(overlapping(item[1], other[1]) for other in sources):
+                if item in held[member] or not any(overlapping(item[1], other[1]) for other in sources):
                     roles[item] = "test"
         elif sampled is not None:
             sources = {item for item in items
@@ -605,7 +608,9 @@ def plan_splits(analyzer):
             continue
         ends = {item for item in roles if item[1][0] != "slice" or None in item[1][1:]}
         for item in roles:
-            monitored = seen[item] == {"monitor"}
+            # Rows that monitor training are validation rows, even if scored later:
+            # a slice, unlike train_test_split, is often cut from a training set.
+            monitored = "monitor" in seen[item]
             middle = bool(ends) and item not in ends
             opening = held_only and item[1][1] is None
             if monitored or middle or opening:
@@ -627,6 +632,15 @@ def plan_splits(analyzer):
         if part is not None and candidate.site not in plan:
             plan[candidate.site] = replace(
                 part, member=numbers.setdefault(("earlier", candidate.base), len(numbers)))
+    # Other slices of the same data, such as X[:100] for a quick fit, start a new lineage
+    # too. As the whole data they would seem to contain the held-out rows.
+    divided = {candidate.base: plan[candidate.site] for candidate in candidates.values()
+               if candidate.site in plan and candidate.segment[0] == "slice"
+               and plan[candidate.site].role == "train"}
+    for candidate in candidates.values():
+        if (candidate.segment[0] == "slice" and candidate.base in divided
+                and candidate.site not in plan):
+            plan[candidate.site] = divided[candidate.base]
     held_roles = defaultdict(set)
     for part in plan.values():
         if part.role != "train":

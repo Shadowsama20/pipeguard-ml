@@ -116,6 +116,24 @@ class SliceTests(SplitCase):
             X_val, X_part = X_train[:1000], X_train[1000:]
             y_val, y_part = y_train[:1000], y_train[1000:]
             model.fit(X_part, y_part, validation_data=(X_val, y_val))
+            print(model.score(X_val, y_val))
+        """)
+
+    def test_validation_part_trains_a_second_model(self):
+        self.check("""\
+            train, valid, test = df[:600], df[600:800], df[800:]
+            model.fit(train[cols], train["y"])
+            print(model.score(valid[cols], valid["y"]))
+            blender.fit(model.predict(valid[cols]), valid["y"])
+            print(blender.score(model.predict(test[cols]), test["y"]))
+        """)
+
+    def test_smaller_training_slice(self):
+        self.check("""\
+            quick.fit(X[:100], y[:100])
+            model.fit(X[:800], y[:800])
+            print(model.score(X[800:], y[800:]))
+            print(quick.predict(X[800:]))
         """)
 
     def test_walk_forward_is_not_multi_test(self):
@@ -323,6 +341,16 @@ class FoldLoopTests(SplitCase):
                 model.fit(X_train, y[train])
                 print(model.score(X_test, y[test]))
         """, (1, "PG001"))
+
+    def test_encoded_column_that_is_not_a_feature(self):
+        self.check("""\
+            df["y"] = LabelEncoder().fit_transform(df["y"])
+            splitter = StratifiedShuffleSplit(n_splits=1, test_size=0.2)
+            for train, test in splitter.split(df, df["y"]):
+                rows, held_out = df.loc[train], df.loc[test]
+            model.fit(rows.drop(columns=["y"]), rows["y"])
+            print(model.score(held_out.drop(columns=["y"]), held_out["y"]))
+        """)
 
 
 if __name__ == "__main__":
