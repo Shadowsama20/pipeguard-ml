@@ -92,6 +92,8 @@ class Model:
     classes: frozenset = frozenset()
     # Evaluated, or possibly evaluated, on rows it was not trained on.
     held_out: bool = False
+    # Known to be scored that way, so refitting the same kind of model is legitimate.
+    checked: bool = False
     # The first evaluation on its own training rows.
     site: object = None
     # Trained on, or received as, a parameter of a function that is never called.
@@ -126,6 +128,7 @@ class TrainingScores:
         self.holds = {}  # container value -> keys of the values in it
         self.escaped = set()  # values that code outside this analysis may evaluate
         self.predictions = {}
+        self.matches = {}  # value of "predictions == labels" -> the predictions
         self.columns = {}  # (frame, column) -> predictions written to it
         self.in_columns = set()
         self.column_reads = {}  # value read from a column -> its predictions
@@ -294,10 +297,12 @@ class TrainingScores:
         if node.func.attr == "fit":
             record.rows = set()
         record.rows.add(self.node_rows(features))
-        record.held_out |= (
+        validated = (
             any(name.endswith("CV") for name in predictors)  # validated inside fit
             or bool(ancestry & self.self_checked)
             or any(kw.arg in VALIDATION_KEYWORDS for kw in node.keywords))
+        record.held_out |= validated
+        record.checked |= validated
         record.unknown_origin |= bool((source.lineage | owner.lineage) & self.analyzer.parameters)
         self.records[reference] = record
         if result.key not in self.unpacked:
@@ -335,9 +340,10 @@ class TrainingScores:
                 record, kind, source.lineage if source is not None else frozenset())
             if record is not None and kind == "other":
                 record.held_out = True  # probably scored somewhere, perhaps by hand
+                record.checked |= bool(source.partitions & {"test", "validation"})
         elif record is not None:
             if not training:
-                record.held_out = True
+                record.held_out = record.checked = True
             elif self.argument(node, 1, "y", "Y") is not None:
                 self.trained_score(record, node, f".{method}()")
 
@@ -382,7 +388,7 @@ class TrainingScores:
             if prediction.model is None:
                 continue
             if prediction.kind != "train":
-                prediction.model.held_out = True
+                prediction.model.held_out = prediction.model.checked = True
             elif len(parts) == 1:  # two predictions are compared with each other, not with labels
                 self.trained_score(prediction.model, node, f"{name}()")
 
@@ -393,7 +399,17 @@ class TrainingScores:
             for key in set().union(*(keys for _, keys in parts)):
                 prediction = self.predictions[key]
                 if prediction.model is not None and prediction.kind == "unlabelled":
-                    prediction.model.held_out = True
+                    prediction.model.held_out = prediction.model.checked = True
+
+    def compared(self, node, value):
+        """Remember predictions == labels: averaging or counting it is an accuracy."""
+        if len(node.ops) == 1 and isinstance(node.ops[0], (ast.Eq, ast.NotEq)):
+            sides = (node.left, node.comparators[0])
+            self.hand_scored(sides)
+            keys = [self.predicted(side) for side in sides]
+            other = sides[bool(keys[0])]
+            if bool(keys[0]) != bool(keys[1]) and self.node_rows(other) != NEW_ROWS:
+                self.matches[value.key] = keys[0] or keys[1]
 
     # Hooks called by the analyzer
 
@@ -428,11 +444,12 @@ class TrainingScores:
                 *(self.holds.get(child.key, ()) for child in values))
         elif isinstance(node, ast.BinOp):
             rows = self.operation_rows(node)
-            self.hand_scored((node.left, node.right))
+            if isinstance(node.op, ast.Sub):  # labels - predictions
+                self.hand_scored((node.left, node.right))
         elif isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
             rows = self.node_rows(node.operand)
         elif isinstance(node, ast.Compare):
-            self.hand_scored((node.left, *node.comparators))
+            self.compared(node, value)
         elif isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
             for generator in node.generators:
                 self.iterate(generator.target, generator.iter)
@@ -474,6 +491,12 @@ class TrainingScores:
                 self.extra[key] = self.extra.get(key, frozenset()).union(*(v.lineage for v in values))
         if package.startswith("sklearn.metrics") and not NOT_METRICS.search(qualified):
             self.metric(node, name)
+        elif name in {"mean", "sum", "count_nonzero", "average"}:
+            for matched in (owner, *values):
+                for key in self.matches.get(matched.key, ()) if matched is not None else ():
+                    prediction = self.predictions[key]
+                    if prediction.model is not None and prediction.kind == "train":
+                        self.trained_score(prediction.model, node, f"{name}() of correct predictions")
         elif len(arguments) > 1 and METRIC_LIKE.search(name):
             self.hand_scored(arguments)
         if name in PASS_THROUGH:
@@ -504,7 +527,7 @@ class TrainingScores:
         names = {self.classes[key][1] for key in self.ancestry(estimator) & self.classes.keys()
                  if self.classes[key][0] not in TRANSFORMER_MODULES}
         self.models.append(Model(set(), set(), None, lineage=set(source.lineage),
-                                 classes=frozenset(names), held_out=True))
+                                 classes=frozenset(names), held_out=True, checked=True))
 
     def iterate(self, target, iterable):
         """The loop variable stands for every model in the iterated container."""
@@ -541,7 +564,7 @@ class TrainingScores:
 
     def finish(self):
         """Findings for models never evaluated on rows they were not trained on."""
-        checked = [model for model in self.models if model.held_out and model.classes]
+        checked = [model for model in self.models if model.checked and model.classes]
         for model in self.models:
             if model.site is None or model.held_out or model.keys & self.escaped:
                 continue

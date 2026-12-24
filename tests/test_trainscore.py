@@ -69,6 +69,20 @@ class TrainingScoreTests(unittest.TestCase):
         """, 2)
         self.reported("print(LogisticRegression().fit(X, y).score(X, y))\n", 1)
 
+    def test_hand_written_accuracy(self):
+        for score in ("(pred == y).mean()", "np.mean(y == pred)", "sum(pred != y)"):
+            with self.subTest(score):
+                self.reported(f"""\
+                    m = LogisticRegression().fit(X, y)
+                    pred = m.predict(X)
+                    print({score})
+                """, 3)
+        self.clean("""\
+            m = LogisticRegression().fit(X, y)
+            print(X[m.predict(X) != y])
+            print((m.predict(X) == 1).mean())
+        """)
+
     def test_training_partition_only(self):
         self.reported("""\
             X_train, X_test, y_train, y_test = train_test_split(X, y)
@@ -245,6 +259,14 @@ class TrainingScoreTests(unittest.TestCase):
             print(final.score(X, y))
         """)
 
+    def test_only_a_scored_model_excuses_a_refit(self):
+        self.reported("""\
+            a = LinearRegression().fit(X, y)
+            print(a.score(X, y))
+            b = LinearRegression().fit(X, y)
+            curve = b.predict(points())
+        """, 2)
+
     def test_refit_changes_the_training_rows(self):
         self.clean("""\
             A, B = load()
@@ -307,7 +329,8 @@ class TrainingScoreTests(unittest.TestCase):
             m.fit(X, y)
             print(m.score(X, y))
             print(m.predict([[1, 2]]))
-            print(m.predict(np.linspace(0, 1, 9).reshape(-1, 1)))
+            grid = m.predict(np.linspace(0, 1, 9).reshape(-1, 1))
+            plt.plot(m.intercept_ + grid)
         """, 3)
 
     def test_models_in_loops(self):
