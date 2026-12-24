@@ -194,6 +194,20 @@ class EntityColumnTests(unittest.TestCase):
             train, test = train_test_split(df)
         """), [])
 
+    def test_a_filter_on_one_entity_column_clears_the_others(self):
+        for order, keep in (
+            ('df.groupby("user_id")["date"].rank(ascending=False)', 'df[df["order"] == 1]'),
+            ('df.groupby("user_id")["date"].transform("max") == df["date"]', 'df[df["order"]]'),
+            ('0', 'df[df.groupby("user_id")["date"].cumcount() == 0]'),
+        ):
+            with self.subTest(keep):
+                self.assertEqual(pg009(f"""
+                    df["total"] = df.groupby("user_id")["amount"].transform("sum")
+                    df["order"] = {order}
+                    latest = {keep}
+                    train, test = train_test_split(latest)
+                """), [])
+
     def test_stratifying_by_the_entity_is_deliberate(self):
         self.assertEqual(pg009("""
             df["last"] = df.groupby("subject")["x"].shift()

@@ -73,8 +73,10 @@ class GroupLeakage:
         self.splitters: dict[int, tuple[str, bool]] = {}
         self.search_cv: dict[int, tuple] = {}
         self.group_bys: dict[int, str] = {}
-        # Row-level results per entity: the entity column, and the names they are stored under.
-        self.entity_features: dict[int, tuple[str, set[str]]] = {}
+        # Row-level results computed per entity, with the entity column.
+        self.entity_features: dict[int, str] = {}
+        # Every name or column holding such a result, including flags such as "is_last".
+        self.entity_names: dict[str, str] = {}
         # Results that may hold one row per entity, with the features computed before that.
         self.collapsed: dict[int, frozenset[int]] = {}
         self.expanded: set[int] = set()
@@ -85,7 +87,7 @@ class GroupLeakage:
     def visit(self, node):
         self.statements.append(node)
         try:
-            if self.entity_features and isinstance(node, (ast.Assign, ast.AnnAssign, ast.Expr)):
+            if self.entity_names and isinstance(node, (ast.Assign, ast.AnnAssign, ast.Expr)):
                 self.drop_filtered(node)
             return super().visit(node)
         finally:
@@ -167,7 +169,7 @@ class GroupLeakage:
         features = lineage & self.entity_features.keys()
         for key in lineage & self.collapsed.keys():
             features -= self.collapsed[key]
-        for column in sorted({self.entity_features[key][0] for key in features}):
+        for column in sorted({self.entity_features[key] for key in features}):
             if any(isinstance(part, ast.Constant) and part.value == column
                    for expression in stratified for part in ast.walk(expression)):
                 continue  # rows of every entity on both sides on purpose
@@ -230,8 +232,13 @@ class GroupLeakage:
                 return
             if not row_level:
                 self.collapsed[result.key] = result.lineage & self.entity_features.keys()
-            elif not self.compared(node):
-                self.entity_features[result.key] = (grouped, self.stored_names())
+                return
+            names, filters = self.stored_names(), self.compared(node)
+            if not filters:
+                self.entity_features[result.key] = grouped
+            elif not names:
+                self.forget_entity({grouped})
+            self.entity_names.update(dict.fromkeys(names | {grouped}, grouped))
 
     def entity_column(self, node):
         """The entity among the literal columns of a groupby call."""
@@ -264,20 +271,24 @@ class GroupLeakage:
             child is node for part in row_filters(self.statements[-1]) for child in ast.walk(part))
 
     def stored_names(self):
+        """Columns, and names of plain results, that the current statement assigns."""
         statement = self.statements[-1] if self.statements else None
-        targets = statement.targets if isinstance(statement, ast.Assign) else []
         names = set()
-        for target in targets:
-            if isinstance(target, ast.Name):
-                names.add(target.id)
-            elif isinstance(target, ast.Attribute):
+        for target in statement.targets if isinstance(statement, ast.Assign) else []:
+            if isinstance(target, ast.Attribute):
                 names.add(target.attr)
             elif self.column_name(target) is not None:
                 names.add(self.column_name(target))
+            elif isinstance(target, ast.Name) and not isinstance(statement.value, ast.Subscript):
+                names.add(target.id)  # last = df.groupby(ID)..., but not df = df[mask]
         return names
 
+    def forget_entity(self, columns):
+        self.entity_features = {key: column for key, column in self.entity_features.items()
+                                if column not in columns}
+
     def drop_filtered(self, statement):
-        """Forget features used to filter rows, often down to one row per entity.
+        """Forget an entity once its columns filter rows, often down to one row per entity.
 
         For example df["n"] = df.groupby(ID).cumcount() followed by df = df[df["n"] == 0].
         """
@@ -294,11 +305,8 @@ class GroupLeakage:
                     mentioned.add(child.id)
                 elif isinstance(child, ast.Attribute):
                     mentioned.add(child.attr)
-        if mentioned:
-            self.entity_features = {
-                key: (column, names) for key, (column, names) in self.entity_features.items()
-                if column not in mentioned and not names & mentioned
-            }
+        self.forget_entity(
+            {column for name, column in self.entity_names.items() if {name, column} & mentioned})
 
 
 def row_filters(statement):
