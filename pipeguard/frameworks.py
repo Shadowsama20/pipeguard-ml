@@ -177,9 +177,8 @@ class Frameworks:
             settings.append(args[0] if args else keywords.get("params"))
         return any(value is not None and value.lineage & self.stoppers for value in settings)
 
-    def dictionary(self, node):
-        """A dict literal, noting LightGBM parameters that turn on early stopping."""
-        result = self.value(self.expression(child) for child in ast.iter_child_nodes(node))
+    def dictionary(self, node, result):
+        """Note LightGBM parameters in a dict literal that turn on early stopping."""
         for key, value in zip(node.keys, node.values):
             if (isinstance(key, ast.Constant) and key.value in EARLY_STOPPING_PARAMETERS
                     and not (isinstance(value, ast.Constant) and disabled(self.expression(value)))):
