@@ -10,11 +10,8 @@ PACKAGES = {"keras", "keras_preprocessing", "lightgbm", "polars", "tensorflow", 
 # Containers of features and labels. Other arguments, such as LightGBM's reference=dtrain,
 # only share bin boundaries and must not mix the partitions.
 MATRICES = {
-    f"{module}.{name}"
-    for module, name in (
-        ("xgboost", "DMatrix"), ("xgboost", "QuantileDMatrix"),
-        ("xgboost", "ExtMemQuantileDMatrix"), ("lightgbm", "Dataset"),
-    )
+    "xgboost.DMatrix", "xgboost.QuantileDMatrix", "xgboost.ExtMemQuantileDMatrix",
+    "lightgbm.Dataset",
 }
 # Native training functions: name -> (training data, monitored data) keywords. The
 # monitored data is the fourth positional argument in LightGBM and in older XGBoost.
@@ -81,7 +78,7 @@ class Frameworks:
     """Mixin for Analyzer; every method returns None for calls it does not handle."""
 
     def start_frameworks(self):
-        # Features of a DMatrix, Dataset or TensorDataset, and all its rows by argument.
+        # Features inside a DMatrix or Dataset, and the tensors of a TensorDataset.
         self.features = {}
         self.members = {}
         self.boosters = set()
