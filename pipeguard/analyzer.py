@@ -935,7 +935,7 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, ast.NodeV
             return owner
 
         if package.startswith("sklearn.") and package.split(".")[1] in PREPROCESSOR_MODULES:
-            if member[:1].isupper() or member in PREPROCESSOR_FACTORIES:
+            if self.is_preprocessor(qualified) or member in PREPROCESSOR_FACTORIES:
                 instance = self.value(preprocessor=member not in STATELESS_PREPROCESSORS)
                 if member in TARGET_ENCODERS:
                     self.target_encoders.add(instance.key)
@@ -1124,6 +1124,13 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, ast.NodeV
         self.overlaps[result.key] = self.location(
             node, "PG005", f"{what} before the split; resample only the training data"
         )
+
+    @staticmethod
+    def is_preprocessor(qualified):
+        """True for the name of a scikit-learn class that transforms features."""
+        package, _, member = qualified.rpartition(".")
+        return (package.startswith("sklearn.") and package.split(".")[1] in PREPROCESSOR_MODULES
+                and member[:1].isupper())
 
     def model_identity(self, node, owner):
         """Identify a model by the variable it is reached through, if any."""

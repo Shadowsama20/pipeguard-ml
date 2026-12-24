@@ -625,6 +625,20 @@ class LimitTests(unittest.TestCase):
         train, test = train_test_split(Node().walk(pd.read_csv("a.csv")))
         """), {("return StandardScaler().fit_transform(X)", "PG001")})
 
+    def test_a_class_that_inherits_a_preprocessor_is_one(self):
+        self.assertEqual(findings("""
+        class Scaler(StandardScaler):
+            label = "ours"
+
+        class Own(StandardScaler):
+            def fit_transform(self, X):
+                return X
+
+        X = Scaler().fit_transform(pd.read_csv("a.csv"))
+        Z = Own().fit_transform(pd.read_csv("b.csv"))
+        X_train, X_test, Z_train, Z_test = train_test_split(X, Z)
+        """), {('X = Scaler().fit_transform(pd.read_csv("a.csv"))', "PG001")})
+
     def test_extreme_nesting_in_an_uncalled_method_is_an_error_not_a_crash(self):
         source = "class A:\n    def f(self):\n        return " + "+".join(["1"] * 900) + "\n"
         with Project({"main.py": source}) as project:

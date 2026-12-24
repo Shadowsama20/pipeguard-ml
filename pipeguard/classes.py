@@ -243,7 +243,7 @@ class ClassAnalysis:
     def instantiate(self, cls, node, args, keywords):
         """Create an instance and run its constructor."""
         # Code that cannot be followed still sees the arguments in the object.
-        value = self.value([*args, *keywords.values()])
+        value = self.value([*args, *keywords.values()], preprocessor=self.inherits_fit(cls))
         instance = self.project.instances[value.key] = Instance(cls)
         constructor = self.find_method(cls, "__init__")
         if constructor is not None:
@@ -254,6 +254,13 @@ class ClassAnalysis:
             if finish is not None:
                 self.call_function(None, same_position(node), [value], {}, finish)
         return value
+
+    def inherits_fit(self, cls):
+        """class Scaler(StandardScaler) that keeps fit and transform is still a StandardScaler."""
+        return (any(self.is_preprocessor(base.qualified)
+                    for parent in self.class_lineage(cls) for base in parent.bases)
+                and not any(self.find_method(cls, name)
+                            for name in ("fit", "transform", "fit_transform")))
 
     def bind_fields(self, instance, value, args, keywords):
         """Fields of a dataclass or typing.NamedTuple, in definition order."""

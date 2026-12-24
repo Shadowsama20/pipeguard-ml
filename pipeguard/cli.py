@@ -11,6 +11,7 @@ import tokenize
 from . import __version__
 from .analyzer import RULE_CODE, Analyzer, parse, suppressions
 from .report import FORMATS, finding_file, to_json, to_sarif
+from .fixes import fix_file, hint
 
 
 SUFFIXES = {".py", ".ipynb"}
@@ -101,13 +102,14 @@ def directory_files(path, onerror):
                 yield Path(root) / name
 
 
-def scan(path, index_splits=()):
+def scan(path, index_splits=(), source=None):
+    """Findings and errors for a file, or for new source text of a .py file."""
     analyzer = Analyzer(index_splits, path=path)
     errors = []
     ignored = {}
     complete = True
     try:
-        for cell, source in sources(path):
+        for cell, source in sources(path) if source is None else [(0, source)]:
             analyzer.cell = cell
             for line, codes in suppressions(source).items():
                 ignored[cell, line] = codes
@@ -164,6 +166,22 @@ def describe(path, finding):
     return f"{location}:{finding.line}:{finding.column}: {finding.code} {finding.message}{suffix}"
 
 
+def hint_line(path, finding, cache):
+    """An indented suggestion for one finding, from the file and cell it is in."""
+    origin = Path(finding.path) if finding.path else path
+    if origin not in cache:
+        cache[origin] = dict(sources(origin))
+    return f"    hint: {hint(cache[origin].get(finding.cell, ''), finding)}"
+
+
+def text_lines(path, diagnostics, hints):
+    cache = {}
+    for finding in diagnostics:
+        yield describe(path, finding)
+        if hints:
+            yield hint_line(path, finding, cache)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Find ML preprocessing data leakage.")
     parser.add_argument("paths", type=Path, nargs="+", help="Python files, notebooks, or directories")
@@ -184,7 +202,17 @@ def main(argv=None):
         help="write findings to FILE instead of standard output; errors still go to standard error",
     )
     parser.add_argument("--version", action="version", version=f"pipeguard {__version__}")
+    parser.add_argument("--hints", action="store_true", help="suggest a fix under each finding")
+    rewrite = parser.add_mutually_exclusive_group()
+    rewrite.add_argument("--fix", action="store_true",
+                         help="rewrite .py files where the fix is proven safe")
+    rewrite.add_argument("--diff", action="store_true",
+                         help="print the changes --fix would make, without writing them")
     options = parser.parse_args(argv)
+    if options.hints and options.format != "text":
+        parser.error("--hints requires --format text")
+    if options.diff and (options.format != "text" or options.output):
+        parser.error("--diff prints a patch and cannot be combined with --format or --output")
     ignored = {code.upper() for code in options.ignore}
     if any(not RULE_CODE.fullmatch(code) for code in ignored):
         parser.error("--ignore requires rule codes such as PG006")
@@ -197,13 +225,23 @@ def main(argv=None):
     results, problems = [], []
     try:
         for path in discover(options.paths):
-            diagnostics, errors = scan(path, options.index_split)
-            diagnostics = [d for d in diagnostics if d.code not in ignored]
+            def check(source=None):
+                diagnostics, errors = scan(path, options.index_split, source)
+                return [d for d in diagnostics if d.code not in ignored], errors
+
+            diagnostics, errors = check()
+            if diagnostics and (options.fix or options.diff):
+                fixed = fix_file(path, check, write=options.fix)
+                if fixed:
+                    print(f"{path}: {'fixed' if options.fix else 'can fix'} {len(fixed)} "
+                          f"finding{'s' * (len(fixed) > 1)} ({', '.join(fixed)})", file=sys.stderr)
+                if fixed and options.fix:
+                    diagnostics, errors = check()
             results += [(path, finding) for finding in diagnostics]
             problems += errors
-            if stream:
-                for finding in diagnostics:
-                    print(describe(path, finding))
+            if stream and not options.diff:
+                for line in text_lines(path, diagnostics, options.hints):
+                    print(line)
             for error in errors:
                 print(error, file=sys.stderr)
             status = max(status, 2 if errors else int(bool(diagnostics)))
@@ -214,7 +252,8 @@ def main(argv=None):
     if stream:
         return status
     if options.format == "text":
-        report = "".join(describe(path, finding) + "\n" for path, finding in results)
+        report = "".join(line + "\n" for path, finding in results
+                         for line in text_lines(path, [finding], options.hints))
     else:
         report = (to_json if options.format == "json" else to_sarif)(results, problems)
     if not options.output:
