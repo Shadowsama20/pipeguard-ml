@@ -14,6 +14,7 @@ from .frameworks import (
 )
 from .temporal import TemporalRules
 from .entities import SPLITTERS, GroupLeakage
+from .classes import ClassAnalysis, ProjectClass
 
 
 PREPROCESSOR_MODULES = {
@@ -193,6 +194,7 @@ class Frame:
     parameters: dict
     returns: list = field(default_factory=list)
     terminated: bool = False
+    number: int = 0  # tells calls of one function apart
 
 
 class Project:
@@ -203,7 +205,8 @@ class Project:
         self.index_splits = frozenset(index_splits)
         self.modules: dict[Path, "Analyzer | None"] = {}
         self.suppressions: dict[str, dict] = {}
-        self.functions: dict[int, Function] = {}
+        self.functions: dict[int, "Function | ProjectClass"] = {}
+        self.instances: dict[int, object] = {}
         # Values naming a module file, and names imported relative to a package.
         self.module_values: dict[int, Path] = {}
         self.aliases: dict[int, tuple[Path, str]] = {}
@@ -286,7 +289,7 @@ class Project:
         return module
 
 
-class Analyzer(Frameworks, TemporalRules, GroupLeakage, ast.NodeVisitor):
+class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, ast.NodeVisitor):
     def __init__(self, index_splits=(), *, project=None, path=None):
         self.project = project or Project(index_splits)
         # Imported modules report findings at their own path; the scanned file uses "".
@@ -300,7 +303,7 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ast.NodeVisitor):
         self.fitted_inputs: dict[int, tuple[int, Value]] = {}
         # The expression each preprocessor was fitted on: enc.fit(df["c"]) and a later
         # enc.transform(df["c"]) evaluate df["c"] twice, as different values.
-        self.fitted_expressions: dict[int, str] = {}
+        self.fitted_expressions: dict[int, tuple] = {}
         self.cv_findings: dict[int, Diagnostic] = {}
         # Target encoder instances, the findings of their fits, and the column each
         # fitted result was written to, so dropping that column drops the fit.
@@ -310,6 +313,7 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ast.NodeVisitor):
         self.overlaps: dict[int, Diagnostic] = {}
         self.trained_on: dict[int, frozenset[int]] = {}
         self.predictions: dict[int, int] = {}
+        self.same_models: dict[int, int] = {}  # the result of fit is the model itself
         self.groups: list[Group] = []
         self.held_out: dict[int, int] = {}
         self.parameters: frozenset[int] = frozenset()
@@ -471,6 +475,10 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ast.NodeVisitor):
             value = self.frames[-1].parameters.get(node.id)
             if value is not None and self.bindings.get(node.id) is value and value.constant:
                 return bool(value.constant[0])
+        if isinstance(node, ast.Attribute) and self.frames:
+            value = self.constant_attribute(node)
+            if value is not None and value.constant:
+                return bool(value.constant[0])
         return None
 
     def visit_With(self, node):
@@ -578,15 +586,19 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ast.NodeVisitor):
             return None
         return module.function_for(module.module_bindings[name], depth + 1)
 
-    def call_function(self, callee, node, args, keywords):
+    def call_function(self, callee, node, args, keywords, function=None):
         """Analyze a project function's body with the caller's arguments.
 
         Returns None when the call cannot be followed, so the caller treats it as
         an opaque call.
         """
-        function = self.function_for(callee)
+        function = function or self.function_for(callee)
+        if function is None and callee.key in self.project.instances:
+            return self.call_object(callee, node, args, keywords)
         if function is None or self.project.exhausted:
             return None
+        if isinstance(function, ProjectClass):
+            return self.instantiate(function, node, args, keywords)
         if (len(self.frames) >= MAX_HELPER_DEPTH
                 or any(frame.function.node is function.node for frame in self.frames)):
             return None
@@ -630,7 +642,8 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ast.NodeVisitor):
         if definition.kwarg is not None:
             bound[definition.kwarg.arg] = self.value(extra_keywords)
 
-        frame = Frame(function, self.location(node, "PG006", ""), self.loop_depth, bound)
+        frame = Frame(function, self.location(node, "PG006", ""), self.loop_depth, bound,
+                      number=next(self.next_key))
         self.called.add(function.node)
         self.bindings = {**function.analyzer.module_bindings, **bound}
         self.cell = function.cell
@@ -655,11 +668,19 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ast.NodeVisitor):
                 for name, binding in list(self.bindings.items()):
                     if binding is argument:
                         self.bindings[name] = latest
+        if self.project.instances and self.mutated:
+            # A method can also change data its object was given earlier.
+            for name, binding in self.bindings.items():
+                if binding.key in self.mutated:
+                    self.bindings[name] = self.latest(binding)
         return self.combine(frame.returns)
 
     def call_project_function(self, node, owner, callee, method, qualified, args, keywords):
         if owner is None:
             return self.call_function(callee, node, args, keywords)
+        result = self.call_method(node, owner, method, args, keywords)
+        if result is not None:
+            return result
         module = self.project.module_values.get(owner.key)
         if not qualified and module is None:
             return None  # a method of a local object, not a module function
@@ -671,7 +692,7 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ast.NodeVisitor):
     def combine(self, returns):
         if not returns:
             return self.value()
-        if len(returns) == 1:
+        if len({result.key for result in returns}) == 1:
             return returns[0]
         sizes = {len(result.items) for result in returns}
         if len(sizes) == 1 and 0 not in sizes:
@@ -689,11 +710,10 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ast.NodeVisitor):
             for index, element in enumerate(target.elts):
                 self.bind(element, value.items[index] if matched else value)
         elif isinstance(target, (ast.Subscript, ast.Attribute)):
-            base = target.value
-            while isinstance(base, (ast.Subscript, ast.Attribute)):
-                base = base.value
-            if isinstance(base, ast.Name):
-                original = self.name(base.id)
+            if self.store_attribute(target, value):
+                return
+            original = self.changed_object(target)
+            if original is not None:
                 column = self.column_name(target)
                 if column is not None:
                     # Only what this value adds: the frame's own lineage already holds
@@ -705,6 +725,8 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ast.NodeVisitor):
                 # Column assignment keeps the rows, so concatenated pieces survive.
                 updated = self.value((frame, value), pieces=original.pieces)
                 self.mutated[original.key] = updated
+                if original.key in self.project.instances:
+                    self.project.instances[updated.key] = self.project.instances[original.key]
                 for name, binding in self.bindings.items():
                     if binding is original:
                         self.bindings[name] = updated
@@ -746,6 +768,9 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ast.NodeVisitor):
             return self.value(constant=(node.value,))
         if isinstance(node, ast.Attribute):
             owner = self.expression(node.value)
+            result = self.instance_attribute(node, owner)
+            if result is not None:
+                return result
             qualified = f"{owner.qualified}.{node.attr}" if owner.qualified else ""
             result = self.value((owner,), qualified=qualified)
             if owner.key in self.project.module_values:
@@ -792,9 +817,10 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ast.NodeVisitor):
         base = node.value
         if isinstance(base, ast.Attribute) and base.attr == "iloc":
             base = base.value
-        if not isinstance(base, ast.Name) or not isinstance(node.slice, ast.Slice):
+        stored = self.stored(base)
+        if stored is None or not isinstance(node.slice, ast.Slice):
             return None
-        pieces = self.name(base.id).pieces
+        pieces = stored.pieces
         bounds = node.slice
         if not pieces or bounds.step is not None:
             return None
@@ -941,7 +967,8 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ast.NodeVisitor):
                 if fitted is not None:
                     fit_key, transformed = fitted
                     if (fit_key in source.lineage or source.key in transformed.lineage
-                            or self.fitted_expressions.get(owner.key) == self.expression_text(node, "X")):
+                            or self.same_expression(self.fitted_expressions.get(owner.key),
+                                                    self.expression_text(node, "X"))):
                         return self.value((source, transformed))
                 return self.value((source,))
 
@@ -1019,12 +1046,16 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ast.NodeVisitor):
             return self.value((source, *parts), statistics=(diagnostic,))
         return None
 
-    @staticmethod
-    def expression_text(node, keyword):
-        """The source expression of a call's first argument or keyword, for matching."""
+    def expression_text(self, node, keyword):
+        """The source expression of a call's first argument or keyword, for matching.
+
+        The same text in another function can name other data, so it includes the scope.
+        """
         argument = node.args[0] if node.args else next(
             (kw.value for kw in node.keywords if kw.arg == keyword or kw.arg in SOURCE_NAMES), None)
-        return ast.dump(argument) if argument is not None else None
+        if argument is None:
+            return None
+        return (*self.expression_scope(argument), ast.dump(argument))
 
     @staticmethod
     def keyword_in(node, name, values):
@@ -1100,12 +1131,20 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ast.NodeVisitor):
             return owner.key  # returned by xgb.train(...), not reached through xgb
         base = node.func.value
         while isinstance(base, (ast.Attribute, ast.Subscript)):
+            stored = self.stored(base)
+            if stored is not None:
+                # self.model, not self
+                return self.same_models.get(stored.key, stored.key)
             base = base.value
         if isinstance(base, ast.Name) and base.id in self.bindings:
-            return self.bindings[base.id].key
-        return owner.key
+            key = self.bindings[base.id].key
+            return self.same_models.get(key, key)
+        return self.same_models.get(owner.key, owner.key)
 
     def train_model(self, node, owner, result, source, keywords, parts):
+        identity = self.model_identity(node, owner)
+        if getattr(node.func, "attr", "") != "fit_predict" and result.key != identity:
+            self.same_models[result.key] = identity
         if source is not None:
             pure_test = "test" in source.partitions and not source.partitions & {"train", "validation"}
             for group in self.groups:
@@ -1115,7 +1154,7 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ast.NodeVisitor):
                     group.test_fits.append(self.location(
                         node, "PG005", "fit trains a model on the held-out test partition"
                     ))
-            self.trained_on[self.model_identity(node, owner)] = source.lineage
+            self.trained_on[identity] = source.lineage
             self.trained_on[result.key] = source.lineage
         for name in EVALUATION_KEYWORDS & keywords.keys():
             if "test" in keywords[name].partitions:

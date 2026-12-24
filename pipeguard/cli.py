@@ -137,7 +137,11 @@ def scan(path, index_splits=()):
         errors.append(f"{path}: {error}")
         complete = False
     if complete:
-        analyzer.finish()
+        try:
+            analyzer.finish()
+        except RecursionError:
+            # Bodies never called are only analyzed here.
+            errors.append(f"{path}: too deeply nested to analyze")
     def suppressed(diagnostic):
         # Findings in imported modules follow the comments in those modules.
         lines = (analyzer.project.suppressions.get(diagnostic.path, {})
