@@ -9,6 +9,8 @@ import re
 import tokenize
 import warnings
 
+from .temporal import TemporalRules
+
 
 PREPROCESSOR_MODULES = {
     "compose", "decomposition", "feature_extraction", "feature_selection", "impute",
@@ -279,7 +281,7 @@ class Project:
         return module
 
 
-class Analyzer(ast.NodeVisitor):
+class Analyzer(TemporalRules, ast.NodeVisitor):
     def __init__(self, index_splits=(), *, project=None, path=None):
         self.project = project or Project(index_splits)
         # Imported modules report findings at their own path; the scanned file uses "".
@@ -318,6 +320,7 @@ class Analyzer(ast.NodeVisitor):
         self.deferred: list[Function] = []
         self.mutated: dict[int, Value] = {}
         self.pending_splits: dict[int, Value] = {}
+        self.temporal_setup()
 
     def visit_Module(self, node):
         # Only directly declared module-level functions are eligible; nested
@@ -398,6 +401,7 @@ class Analyzer(ast.NodeVisitor):
 
     def visit_Assign(self, node):
         result = self.expression(node.value)
+        self.temporal_names(node.value, result)
         for target in node.targets:
             self.bind(target, result)
 
@@ -406,8 +410,9 @@ class Analyzer(ast.NodeVisitor):
             self.bind(node.target, self.expression(node.value))
 
     def visit_AugAssign(self, node):
-        self.bind(node.target, self.value((self.expression(node.target),
-                                          self.expression(node.value))))
+        result = self.value((self.expression(node.target), self.expression(node.value)))
+        self.temporal_names(ast.BinOp(node.target, node.op, node.value), result)
+        self.bind(node.target, result)
 
     def visit_Expr(self, node):
         self.expression(node.value)
@@ -689,8 +694,9 @@ class Analyzer(ast.NodeVisitor):
                     for key in value.lineage - original.lineage:
                         if self.fits.get(key, set()) & self.target_fits:
                             self.column_fits[key] = column
+                frame, value = self.temporal_assignment(target, original, value)
                 # Column assignment keeps the rows, so concatenated pieces survive.
-                updated = self.value((original, value), pieces=original.pieces)
+                updated = self.value((frame, value), pieces=original.pieces)
                 self.mutated[original.key] = updated
                 for name, binding in self.bindings.items():
                     if binding is original:
@@ -737,9 +743,11 @@ class Analyzer(ast.NodeVisitor):
             result = self.value((owner,), qualified=qualified)
             if owner.key in self.project.module_values:
                 self.project.aliases[result.key] = (self.project.module_values[owner.key], node.attr)
-            return result
+            return self.temporal_attribute(node, result)
         if isinstance(node, ast.Call):
-            return self.call(node)
+            return self.temporal_call(node, self.call(node))
+        if isinstance(node, ast.Dict):
+            return self.temporal_dict(node)
         if isinstance(node, ast.Subscript):
             owner = self.expression(node.value)
             if isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, int):
@@ -750,6 +758,7 @@ class Analyzer(ast.NodeVisitor):
             kept = self.labels(node.slice)
             if kept is not None and isinstance(node.slice, (ast.List, ast.Tuple)):
                 result = self.without_columns(result, kept=kept)
+            result = self.temporal_subscript(node, owner, result)
             piece = self.positional_piece(node)
             return replace(result, partitions=piece.partitions) if piece else result
         if isinstance(node, (ast.List, ast.Tuple)):
@@ -808,6 +817,7 @@ class Analyzer(ast.NodeVisitor):
                 args[0] = self.expression(function.body)
             finally:
                 self.bindings = saved
+        self.call_details[node] = (owner, method, qualified, args, keywords)
         parts = [*args, *keywords.values()]
         if qualified == "sklearn.model_selection.train_test_split":
             return self.split(args)
@@ -1195,6 +1205,7 @@ class Analyzer(ast.NodeVisitor):
             self.diagnostics.update(features.test_statistics)
 
     def split(self, args):
+        self.temporal_features(*args[:2])
         items = []
         nested = any(source.partitions & {"train", "validation"} for source in args)
         held_out = "validation" if nested else "test"
