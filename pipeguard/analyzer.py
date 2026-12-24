@@ -9,6 +9,8 @@ import re
 import tokenize
 import warnings
 
+from .entities import SPLITTERS, GroupLeakage
+
 
 PREPROCESSOR_MODULES = {
     "compose", "decomposition", "feature_extraction", "feature_selection", "impute",
@@ -279,7 +281,7 @@ class Project:
         return module
 
 
-class Analyzer(ast.NodeVisitor):
+class Analyzer(GroupLeakage, ast.NodeVisitor):
     def __init__(self, index_splits=(), *, project=None, path=None):
         self.project = project or Project(index_splits)
         # Imported modules report findings at their own path; the scanned file uses "".
@@ -318,6 +320,7 @@ class Analyzer(ast.NodeVisitor):
         self.deferred: list[Function] = []
         self.mutated: dict[int, Value] = {}
         self.pending_splits: dict[int, Value] = {}
+        self.init_entities()
 
     def visit_Module(self, node):
         # Only directly declared module-level functions are eligible; nested
@@ -739,7 +742,9 @@ class Analyzer(ast.NodeVisitor):
                 self.project.aliases[result.key] = (self.project.module_values[owner.key], node.attr)
             return result
         if isinstance(node, ast.Call):
-            return self.call(node)
+            result = self.call(node)
+            self.note_entities(node, result)
+            return result
         if isinstance(node, ast.Subscript):
             owner = self.expression(node.value)
             if isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, int):
@@ -809,6 +814,7 @@ class Analyzer(ast.NodeVisitor):
             finally:
                 self.bindings = saved
         parts = [*args, *keywords.values()]
+        self.check_groups(node, owner, method, qualified, args, keywords)
         if qualified == "sklearn.model_selection.train_test_split":
             return self.split(args)
         if qualified in self.index_splits:
@@ -871,8 +877,8 @@ class Analyzer(ast.NodeVisitor):
         if package.split(".")[0] == "imblearn" and member[:1].isupper():
             return self.value(parts, qualified=qualified)
         if package == "sklearn.model_selection":
-            if qualified in CV_SEARCHES or qualified in HOLDOUT_SPLITTERS:
-                return self.value(qualified=qualified)
+            if qualified in CV_SEARCHES or member in SPLITTERS:
+                return self.splitter(qualified, args, keywords)
             if member in CV_FUNCTIONS:
                 features = args[1] if len(args) > 1 else keywords.get("X")
                 self.check_cross_validation(features)
