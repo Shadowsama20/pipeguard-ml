@@ -9,6 +9,8 @@ import re
 import tokenize
 import warnings
 
+from pipeguard.trainscore import TrainingScores
+
 
 PREPROCESSOR_MODULES = {
     "compose", "decomposition", "feature_extraction", "feature_selection", "impute",
@@ -318,6 +320,7 @@ class Analyzer(ast.NodeVisitor):
         self.deferred: list[Function] = []
         self.mutated: dict[int, Value] = {}
         self.pending_splits: dict[int, Value] = {}
+        self.scores = TrainingScores(self, self.location)
 
     def visit_Module(self, node):
         # Only directly declared module-level functions are eligible; nested
@@ -495,6 +498,8 @@ class Analyzer(ast.NodeVisitor):
             # Loop variables are not bound to the iterable: an element of a
             # sequence of splits would otherwise mix every partition.
             self.expression(node.test if isinstance(node, ast.While) else node.iter)
+            if not isinstance(node, ast.While):
+                self.scores.iterate(node.target, node.iter)
             self.visit_block(node.body)
             self.visit_block(node.orelse)
         finally:
@@ -620,6 +625,7 @@ class Analyzer(ast.NodeVisitor):
 
         frame = Frame(function, self.location(node, "PG006", ""), self.loop_depth, bound)
         self.called.add(function.node)
+        self.scores.followed.add(node)
         self.bindings = {**function.analyzer.module_bindings, **bound}
         self.cell = function.cell
         self.frames.append(frame)
@@ -692,6 +698,7 @@ class Analyzer(ast.NodeVisitor):
                 # Column assignment keeps the rows, so concatenated pieces survive.
                 updated = self.value((original, value), pieces=original.pieces)
                 self.mutated[original.key] = updated
+                self.scores.assigned(target, original, updated, value)
                 for name, binding in self.bindings.items():
                     if binding is original:
                         self.bindings[name] = updated
@@ -728,7 +735,7 @@ class Analyzer(ast.NodeVisitor):
 
     def expression(self, node):
         if isinstance(node, ast.Name):
-            return self.name(node.id)
+            return self.scores.observe(node, self.name(node.id))
         if isinstance(node, ast.Constant):
             return self.value(constant=(node.value,))
         if isinstance(node, ast.Attribute):
@@ -737,24 +744,25 @@ class Analyzer(ast.NodeVisitor):
             result = self.value((owner,), qualified=qualified)
             if owner.key in self.project.module_values:
                 self.project.aliases[result.key] = (self.project.module_values[owner.key], node.attr)
-            return result
+            return self.scores.observe(node, result)
         if isinstance(node, ast.Call):
-            return self.call(node)
+            return self.scores.observe(node, self.call(node))
         if isinstance(node, ast.Subscript):
             owner = self.expression(node.value)
             if isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, int):
                 index = node.slice.value
                 if -len(owner.items) <= index < len(owner.items):
-                    return owner.items[index]
+                    return self.scores.observe(node, owner.items[index])
             result = self.value((owner, self.expression(node.slice)))
             kept = self.labels(node.slice)
             if kept is not None and isinstance(node.slice, (ast.List, ast.Tuple)):
                 result = self.without_columns(result, kept=kept)
+            self.scores.observe(node, result)
             piece = self.positional_piece(node)
             return replace(result, partitions=piece.partitions) if piece else result
         if isinstance(node, (ast.List, ast.Tuple)):
             items = tuple(self.expression(element) for element in node.elts)
-            return self.value(items, items=items)
+            return self.scores.observe(node, self.value(items, items=items))
         if isinstance(node, ast.NamedExpr):
             value = self.expression(node.value)
             self.bind(node.target, value)
@@ -764,10 +772,12 @@ class Analyzer(ast.NodeVisitor):
         if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
             self.loop_depth += 1
             try:
-                return self.value(self.expression(child) for child in ast.iter_child_nodes(node))
+                return self.scores.observe(
+                    node, self.value(self.expression(child) for child in ast.iter_child_nodes(node)))
             finally:
                 self.loop_depth -= 1
-        return self.value(self.expression(child) for child in ast.iter_child_nodes(node))
+        return self.scores.observe(
+            node, self.value(self.expression(child) for child in ast.iter_child_nodes(node)))
 
     def positional_piece(self, node):
         """Return the first or last concatenated piece selected by frame[:n] or frame[n:]."""
@@ -1245,6 +1255,7 @@ class Analyzer(ast.NodeVisitor):
                 self.project.budget = INLINE_BUDGET
                 self.cell = function.cell
                 self.analyze_body(function.node)
+        self.diagnostics.update(self.scores.finish())
         repeated, single = [], False
         for group in self.groups:
             if group.origin is not None and group.origin in self.called:
