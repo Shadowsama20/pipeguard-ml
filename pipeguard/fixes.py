@@ -20,33 +20,14 @@ from .analyzer import LEGACY_MODULES, parse
 SPLIT = "sklearn.model_selection.train_test_split"
 CV_CALLS = {f"sklearn.model_selection.{name}"
             for name in ("cross_val_score", "cross_validate", "cross_val_predict")}
-TEXT_OPTIONS = {
-    "analyzer", "binary", "decode_error", "encoding", "lowercase", "max_features", "ngram_range",
-    "norm", "preprocessor", "smooth_idf", "stop_words", "strip_accents", "sublinear_tf",
-    "token_pattern", "tokenizer", "use_idf",
-}
-# Preprocessors that can be fitted on fewer rows without the later transform failing, and
-# their options known to keep that true. Encoders can meet categories that are only in the
-# test rows, min_df can empty a smaller vocabulary, and copy=False changes the input.
-VECTORIZERS = {
-    f"sklearn.feature_extraction.text.{name}": TEXT_OPTIONS
-    for name in ("CountVectorizer", "TfidfVectorizer")
-}
-MOVABLE = {
-    "sklearn.preprocessing.StandardScaler": {"with_mean", "with_std"},
-    "sklearn.preprocessing.MinMaxScaler": {"feature_range", "clip"},
-    "sklearn.preprocessing.MaxAbsScaler": set(),
-    "sklearn.preprocessing.RobustScaler": {
-        "with_centering", "with_scaling", "quantile_range", "unit_variance"},
-    "sklearn.impute.SimpleImputer": {"missing_values", "strategy", "fill_value"},
-    **VECTORIZERS,
-}
+# Scalers keep the number of columns and accept any later rows, so fitting them on fewer
+# rows cannot break the code that follows. An encoder can meet categories that are only in
+# the test rows, and a text vectorizer, an imputer or PCA can return fewer columns.
+MOVABLE = {f"sklearn.preprocessing.{name}"
+           for name in ("StandardScaler", "MinMaxScaler", "MaxAbsScaler", "RobustScaler")}
 # Already fitted on the training rows, so only the second fit has to go.
-REUSABLE = {
-    **MOVABLE,
-    "sklearn.decomposition.PCA": {
-        "n_components", "whiten", "svd_solver", "tol", "iterated_power", "random_state"},
-}
+REUSABLE = MOVABLE | {f"sklearn.feature_extraction.text.{name}"
+                      for name in ("CountVectorizer", "TfidfVectorizer")}
 CV_OPTIONS = {"cv", "error_score", "groups", "method", "n_jobs", "pre_dispatch",
               "return_train_score", "scoring", "verbose", "y"}
 SPLIT_OPTIONS = {"random_state", "shuffle", "stratify", "test_size", "train_size"}
@@ -178,9 +159,9 @@ class Module:
         comment = self.comments.get(statement.end_lineno)
         return f"  {comment}" if comment else ""
 
-    def delete(self, statement, replacement=""):
+    def delete(self, statement):
         self.own_lines(statement)
-        return (self.starts[statement.lineno - 1], self.starts[statement.end_lineno], replacement)
+        return (self.starts[statement.lineno - 1], self.starts[statement.end_lineno], "")
 
     def replace(self, node, text):
         return self.start(node), self.end(node), text
@@ -335,18 +316,18 @@ class Module:
                         for target in statement.targets))
 
     def constructor(self, node, allowed):
-        """The qualified class of a constructor call with only known options."""
-        require(isinstance(node, ast.Call))
-        name = self.qualified(node.func)
-        require(name in allowed and self.pure(node))
-        require(not node.args or name.endswith(".MinMaxScaler") and len(node.args) == 1)
-        require(all(kw.arg in allowed[name] for kw in node.keywords))
-        return name
+        """Refuse anything but a plain constructor call of an allowed class.
+
+        pure() rejects copy=False, which would change the input; copy can be positional.
+        """
+        require(isinstance(node, ast.Call) and not node.args)
+        require(self.qualified(node.func) in allowed and self.pure(node))
 
     def instance(self, owner, before, body, scope, allowed):
-        """The class of a preprocessor, given inline or by a name assigned in this block."""
+        """Refuse a preprocessor not constructed inline or assigned to a name in this block."""
         if not isinstance(owner, ast.Name):
-            return self.constructor(owner, allowed)
+            self.constructor(owner, allowed)
+            return
         position = (before.lineno, before.col_offset)
         stores = [node for name, node in names(scope) if name == owner.id
                   and not (isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load))
@@ -358,24 +339,7 @@ class Module:
                 and any(item is statement for item in body))
         between = body[body.index(statement) + 1:body.index(before)]
         require(not any(mentions(item, {owner.id}) for item in between))
-        return self.constructor(statement.value, allowed)
-
-    def sequence(self, node, before, body):
-        """True for text data known to have a length, unlike a generator or a file."""
-        if isinstance(node, ast.Name):
-            stores = [item for item in body[:body.index(before)] if mentions(item, {node.id})
-                      and isinstance(item, ast.Assign)
-                      and any(isinstance(target, ast.Name) and target.id == node.id
-                              for target in item.targets)]
-            return bool(stores) and self.sequence(stores[-1].value, stores[-1], body)
-        if isinstance(node, ast.Attribute):
-            return node.attr == "values" and self.sequence(node.value, before, body)
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-            return (node.func.attr in {"apply", "astype", "fillna", "map", "tolist"}
-                    and self.sequence(node.func.value, before, body))
-        if isinstance(node, ast.Subscript):
-            return isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str)
-        return isinstance(node, (ast.List, ast.ListComp))
+        self.constructor(statement.value, allowed)
 
     def split_targets(self, statement):
         """The call and target names of a, b, ... = train_test_split(...), or None."""
@@ -402,10 +366,10 @@ class Learned:
         require(method_call(fit, "fit", "fit_transform"))
         self.source, self.owner = fit.args[0], fit.func.value
         self.first = self.last = statement
-        self.edits, self.comments, self.suffix = [], ["", ""], ""
+        self.edits, self.comments = [], ["", ""]
         inline = not isinstance(self.owner, ast.Name)
         self.fresh = self.owner if inline else None  # a constructor that needs a name
-        self.kind = module.instance(self.owner, statement, self.body, self.scope, MOVABLE)
+        module.instance(self.owner, statement, self.body, self.scope, MOVABLE)
         result = fit
         if fit.func.attr == "fit":
             parent = module.parents[fit]
@@ -414,18 +378,11 @@ class Learned:
                 self.same_input(result)
             else:
                 result = self.separate_transform(fit, statement, inline)
-        outer = module.parents[result]
-        if (isinstance(outer, ast.Attribute) and outer.attr == "toarray"
-                and isinstance(module.parents[outer], ast.Call)):
-            result = module.parents[outer]
-            require(not result.args and not result.keywords and self.kind in VECTORIZERS)
-            self.suffix = ".toarray()"
         require(isinstance(self.last, ast.Assign) and self.last.value is result
                 and len(self.last.targets) == 1 and isinstance(self.last.targets[0], ast.Name))
         self.output = self.last.targets[0].id
         self.name = self.owner.id if isinstance(self.owner, ast.Name) else None
         require(module.pure(self.source) and not isinstance(self.source, ast.Tuple))
-        require(self.kind not in VECTORIZERS or module.sequence(self.source, self.first, self.body))
         self.comments[self.last is not self.first] = module.comment(self.last)
         self.edits.append(module.delete(self.last))
         self.keep = loaded(self.source, self.owner) | {self.output, self.name}
@@ -491,11 +448,10 @@ def move_after_split(module, fit):
     lines, name = [], learned.name
     if learned.fresh is not None:
         require(not loaded(learned.fresh) & set(targets))
-        name = module.unused_name("vectorizer" if learned.kind in VECTORIZERS else
-                                  "imputer" if learned.kind.endswith("Imputer") else "scaler")
+        name = module.unused_name("scaler")
         lines.append(f"{name} = {module.text(learned.fresh)}")
-    lines.append(f"{train} = {name}.fit_transform({train}){learned.suffix}{learned.comments[0]}")
-    lines.append(f"{test} = {name}.transform({test}){learned.suffix}{learned.comments[1]}")
+    lines.append(f"{train} = {name}.fit_transform({train}){learned.comments[0]}")
+    lines.append(f"{test} = {name}.transform({test}){learned.comments[1]}")
     edits = [*learned.edits, module.insert_after(statement, lines)]
     source = module.text(learned.source)
     if source != learned.output:
@@ -506,7 +462,7 @@ def move_after_split(module, fit):
 def move_into_pipeline(module, fit):
     """Let cross-validation fit the preprocessor in each fold through a pipeline."""
     learned = Learned(module, fit)
-    require(not learned.suffix)
+    require(not any(learned.comments))
     statement = learned.consumer()
     require(isinstance(statement, (ast.Assign, ast.Expr)))
     calls = [node for node in ast.walk(statement) if isinstance(node, ast.Call)
@@ -529,12 +485,7 @@ def move_into_pipeline(module, fit):
     if learned.name:
         # The pipeline fits clones, so this object is no longer fitted itself.
         module.dead_after(learned.name, statement, learned.body, learned.scope)
-    edits = [edit for edit in learned.edits]
-    if any(learned.comments):
-        start, end, _ = edits.pop()
-        kept = learned.comments[learned.last is not learned.first]
-        edits.append((start, end, kept and module.indent(learned.last) + kept.strip() + module.newline))
-        require(learned.last is learned.first or not learned.comments[0])
+    edits = list(learned.edits)
     maker = pipeline_name(module, call, learned.first, edits)
     owner = learned.name or module.text(learned.fresh)
     edits.append(module.replace(call.args[0], f"{maker}({owner}, {module.text(call.args[0])})"))
@@ -591,9 +542,10 @@ def transform_test(module, fit):
     else:
         raise Refused
     targets = found[1]
-    (test,) = set(targets) & loaded(fit.args[0]) if len(
-        set(targets) & loaded(fit.args[0])) == 1 else (None,)
-    require(test is not None and targets.index(test) % 2 == 1)
+    used = set(targets) & loaded(fit.args[0])
+    require(len(used) == 1)
+    test = used.pop()
+    require(targets.index(test) % 2 == 1)
     train = targets[targets.index(test) - 1]
     require(module.pure(fit.args[0]) and module.pure(fits[0].args[0]))
     require(part(fit.args[0], test) == part(fits[0].args[0], train))
@@ -647,7 +599,8 @@ def imported_elsewhere(path):
     else:
         root = path.resolve().parent
     statement = re.compile(
-        rf"^[\s\"]*(?:from\s[^\n]*import\s*\([^)]*|(?:from|import)\s[^\n]*)(?<!\w){re.escape(path.stem)}(?!\w)",
+        rf"^[\s\"]*(?:from\s[^\n]*import\s*\([^)]*|(?:from|import|%run)\s[^\n]*)"
+        rf"(?<!\w){re.escape(path.stem)}(?!\w)",
         re.MULTILINE)
     for other in directory_files(root, None):
         if other.resolve() != path.resolve():
@@ -856,7 +809,6 @@ def cross_validation_hint(source, _, nodes):
 def overlap_hint(source, finding, nodes):
     message = finding.message
     if "fit_resample" in message:
-        name, _, _ = described(source, nodes)
         sampler = next((short(source, node.func.value) for node in nodes
                         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)), "")
         return (f"split first and call {sampler or 'the sampler'}.fit_resample on the training part, "

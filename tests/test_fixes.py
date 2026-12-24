@@ -90,14 +90,6 @@ class MoveAfterSplitTests(FixCase):
                    "a, b = train_test_split(X)\nscaler = StandardScaler()\n"
                    "a = scaler.fit_transform(a)\nb = scaler.transform(b)\n")
 
-    def test_vectorizer_keeps_toarray(self):
-        self.fixes(
-            "X = TfidfVectorizer().fit_transform(df['text']).toarray()\n" + SPLIT,
-            SPLIT.replace("(X,", "(df['text'],") + "scaler = TfidfVectorizer()\n".replace(
-                "scaler", "vectorizer")
-            + "X_train = vectorizer.fit_transform(X_train).toarray()\n"
-            "X_test = vectorizer.transform(X_test).toarray()\n")
-
     def test_inside_function_and_unused_name(self):
         self.fixes(
             "scaler = None\ndef run(X, y):\n    X = StandardScaler().fit_transform(X)\n    "
@@ -131,6 +123,8 @@ class MoveAfterSplitTests(FixCase):
             "code in a string": scale + SPLIT + "df.eval('a + @X')\n",
             "encoder may fail on unseen categories":
                 "X = OneHotEncoder().fit_transform(X)\n" + SPLIT,
+            "vocabulary can shrink": "X = TfidfVectorizer().fit_transform(df['text'])\n" + SPLIT,
+            "components can shrink": "X = PCA(0.9).fit_transform(X)\n" + SPLIT,
             "option not known to be safe": "X = StandardScaler(copy=False).fit_transform(X)\n" + SPLIT,
             "stratified on it": scale + SPLIT.replace("random_state=0", "stratify=X[:, 0]"),
             "split again": scale + SPLIT + "c, d = train_test_split(X)\n",
@@ -164,6 +158,11 @@ class TransformTestTests(FixCase):
         body = SPLIT + ("sc = StandardScaler()\nX_train = sc.fit_transform(X_train)\n"
                         "X_test = sc.fit_transform(X_test)  # test\n")
         self.fixes(body, body.replace("fit_transform(X_test)", "transform(X_test)"), "PG002")
+
+    def test_vectorizer(self):
+        body = SPLIT + ("v = TfidfVectorizer(min_df=2)\nv.fit(X_train['t'])\n"
+                        "b = v.fit_transform(X_test['t'])\n")
+        self.fixes(body, body.replace("v.fit_transform", "v.transform"), "PG002")
 
     def test_wrapped_columns_and_matching_steps(self):
         body = SPLIT + (
@@ -209,9 +208,9 @@ class PipelineTests(FixCase):
     def test_named_scaler_and_existing_import(self):
         header = HEADER + "from sklearn.pipeline import make_pipeline as mp\n"
         self.fixes(
-            "sc = StandardScaler()\n# scale\nX = sc.fit_transform(X)  # all rows\n"
+            "sc = StandardScaler()\n# scale\nX = sc.fit_transform(X)\n"
             "s = cross_val_score(LogisticRegression(C=2), X=X, y=y)\n",
-            "sc = StandardScaler()\n# scale\n# all rows\n"
+            "sc = StandardScaler()\n# scale\n"
             "s = cross_val_score(mp(sc, LogisticRegression(C=2)), X=X, y=y)\n", "PG004", header)
 
     def test_refusals(self):
@@ -223,8 +222,7 @@ class PipelineTests(FixCase):
             "fit parameters": scale + "cross_val_score(m, Xs, y, fit_params={'a': 1})\n",
             "custom scorer": scale + "cross_val_score(m, Xs, y, scoring=score)\n",
             "in a loop": scale + "for m in models:\n    cross_val_score(m, Xs, y)\n",
-            "dense output": "Xs = TfidfVectorizer().fit_transform(df['t']).toarray()\n"
-                            "cross_val_score(m, Xs, y)\n",
+            "comment would be lost": scale[:-1] + "  # note\n" + "cross_val_score(m, Xs, y)\n",
             "name taken": "def make_pipeline():\n    pass\n" + scale + "cross_val_score(m, Xs, y)\n",
         }.items():
             with self.subTest(name):
