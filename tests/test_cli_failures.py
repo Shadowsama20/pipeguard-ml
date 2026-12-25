@@ -70,6 +70,33 @@ class FailureTests(unittest.TestCase):
         self.assertEqual(output.count("PG001"), 1)
         self.assertEqual(len(errors.splitlines()), 2, errors)
 
+    @unittest.skipIf(os.name == "nt", "needs POSIX permissions")
+    def test_folder_without_access(self):
+        data = self.root / "data"
+        (data / "inner").mkdir(parents=True)
+        self.write("z.py", "import data\n" + LEAK)
+        denied = PermissionError(13, "Permission denied", str(data))
+        stat, scandir = os.stat, os.scandir
+
+        def inside(path):
+            return isinstance(path, (str, os.PathLike)) and str(data) + os.sep in str(path) + os.sep
+
+        def no_stat(path, *args, **options):
+            if inside(path) and str(path) != str(data):  # as for a user without access
+                raise denied
+            return stat(path, *args, **options)
+
+        def no_list(path="."):
+            if inside(path):
+                raise denied
+            return scandir(path)
+
+        with mock.patch("os.stat", no_stat), mock.patch("os.scandir", no_list):
+            status, output, errors = self.run_main(self.root)
+        self.assertEqual(status, 2)
+        self.assertIn("z.py:5:5: PG001", output)
+        self.assertEqual(len(errors.splitlines()), 1, errors)
+
     def test_shell_command_continued_on_the_next_line(self):
         cells = ["!pip install pandas \\\n    scikit-learn \\\n    numpy\nx = 1\n", LEAK]
         self.write("a.ipynb", json.dumps({"cells": [

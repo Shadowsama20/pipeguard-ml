@@ -12,6 +12,7 @@ import contextlib
 import difflib
 import io
 import os
+from pathlib import Path
 import re
 import stat
 import sys
@@ -595,19 +596,19 @@ def imported_elsewhere(path):
     """True if another file of the project may import names from this one."""
     from .cli import directory_files  # cli imports this module
 
-    root = path.resolve().parent
+    root = Path(os.path.realpath(path)).parent
     for _ in range(5):
-        if any((root / marker).exists() for marker in (".git", "pyproject.toml", "setup.py", "setup.cfg")):
+        if any(os.path.exists(root / marker) for marker in (".git", "pyproject.toml", "setup.py", "setup.cfg")):
             break
         root = root.parent
     else:
-        root = path.resolve().parent
+        root = Path(os.path.realpath(path)).parent
     statement = re.compile(
         rf"^[ \t\"]*(?:from\s[^\n]*import\s*\([^)]*|(?:from|import|%run)\s[^\n]*)"
         rf"(?<!\w){re.escape(path.stem)}(?!\w)",
         re.MULTILINE)
     for other in directory_files(root, None):
-        if other.resolve() != path.resolve():
+        if os.path.realpath(other) != os.path.realpath(path):
             try:
                 if statement.search(other.read_text(encoding="utf-8", errors="replace")):
                     return True

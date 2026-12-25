@@ -86,16 +86,13 @@ def sources(path):
         yield number, "".join(lines)
 
 
-def discover(paths):
+def discover(paths, onerror):
+    """The files to scan; onerror is called with the error for each unreadable folder."""
     seen = set()
-
-    def fail(error):
-        raise error
-
     for path in paths:
-        if path.is_dir():
-            candidates = directory_files(path, fail)
-        elif not path.is_file():
+        if os.path.isdir(path):
+            candidates = directory_files(path, onerror)
+        elif not os.path.isfile(path):
             raise ValueError(f"{path} does not exist or is not a regular file")
         elif path.suffix not in SUFFIXES:
             raise ValueError(f"{path} must end in .py or .ipynb")
@@ -116,7 +113,7 @@ def directory_files(path, onerror):
             if Path(name).suffix in SUFFIXES and not name.startswith("."):
                 file = Path(root) / name
                 # Reading a named pipe would wait forever. A dangling link is an error.
-                if file.is_file() or not os.path.exists(file):
+                if os.path.isfile(file) or not os.path.exists(file):
                     yield file
 
 
@@ -286,9 +283,14 @@ def run(argv):
     status = 0
     # Text goes to the terminal file by file; other reports are written once complete.
     stream = options.format == "text" and not options.output
-    results, problems = [], []
+    results, problems, unreadable = [], [], []
+
+    def folder_error(error):
+        print(error, file=sys.stderr)
+        unreadable.append(str(error))
+
     try:
-        for path in discover(options.paths):
+        for path in discover(options.paths, folder_error):
             def check(source=None):
                 diagnostics, errors = scan(path, options.index_split, source)
                 return [d for d in diagnostics if d.code not in ignored], errors
@@ -320,6 +322,9 @@ def run(argv):
     except (OSError, ValueError) as error:
         print(error, file=sys.stderr)
         problems.append(str(error))
+        status = 2
+    if unreadable:
+        problems += unreadable
         status = 2
     if stream:
         return status

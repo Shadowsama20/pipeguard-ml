@@ -315,7 +315,7 @@ class Project:
     def module_file(base, parts):
         candidate = base.joinpath(*parts)
         for path in (candidate.with_name(candidate.name + ".py"), candidate / "__init__.py"):
-            if path.is_file():
+            if os.path.isfile(path):  # False, not an error, in a folder without access
                 return path
         return None
 
@@ -328,7 +328,7 @@ class Project:
             found, base = None, origin.parent
             for _ in range(MAX_PARENT_SEARCH):
                 found = self.module_file(base, dotted.split("."))
-                if found or any((base / marker).exists() for marker in PROJECT_MARKERS):
+                if found or any(os.path.exists(base / marker) for marker in PROJECT_MARKERS):
                     break
                 if base.parent == base:
                     break
@@ -342,12 +342,12 @@ class Project:
             base = base.parent
         if not dotted:
             init = base / "__init__.py"
-            return init if init.is_file() else None
+            return init if os.path.isfile(init) else None
         return self.module_file(base, dotted.split("."))
 
     def load(self, path):
         """Analyze an imported project module once; None if it cannot be used."""
-        path = path.resolve()
+        path = Path(os.path.realpath(path))
         if path in self.modules:
             return self.modules[path]  # None while loading: a circular import
         if len(self.modules) >= MAX_MODULES:
