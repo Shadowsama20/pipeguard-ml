@@ -297,6 +297,7 @@ class ReviewRegressionTests(FixCase):
             self.SCALE + "X_test, X_train = train_test_split(Xs, test_size=0.8)\n",
             self.SCALE + "X_train, y_train, X_test, y_test = train_test_split(Xs, y)\n",
             self.SCALE + "a, b, c, d = train_test_split(Xs, y)\nLogisticRegression().fit(b, d)\n",
+            self.SCALE + "Xte, Xtr = train_test_split(Xs, test_size=0.8)\n",
             "X_te, X_tr = train_test_split(X, test_size=0.8)\nsc = StandardScaler()\n"
             "X_te = sc.fit_transform(X_te)\nX_tr = sc.fit_transform(X_tr)\n",
         ):
@@ -310,6 +311,7 @@ class ReviewRegressionTests(FixCase):
             "square root": self.RANGE + self.PARTS + "b = np.sqrt(X_test)\n",
             "power": self.RANGE + self.PARTS + "b = X_test ** 0.5\n",
             "function passed on": self.RANGE + self.PARTS + "b = pd.DataFrame(X_test).apply(np.log)\n",
+            "bins": self.RANGE + self.PARTS + "b = (X_test * 10).astype(int)\n",
             "assertion": self.RANGE + self.PARTS + "assert X_test.min() >= 0\n",
             "box-cox": "from sklearn.preprocessing import PowerTransformer\n" + self.RANGE
                        + self.PARTS + "PowerTransformer(method='box-cox').fit(X_train)\n",

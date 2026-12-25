@@ -401,6 +401,11 @@ class Module:
             operands = []
             if isinstance(node, ast.Attribute) and node.attr in BOUNDED_NAMES:
                 return True
+            # Bins such as (X * 10).astype(int) become negative or too large, not an error.
+            if (isinstance(node, ast.Attribute) and node.attr == "astype"
+                    and isinstance(node.value, ast.BinOp)
+                    and not isinstance(node.value.op, (ast.BitAnd, ast.BitOr))):
+                return True
             if isinstance(node, ast.Assert) and any(
                     isinstance(child, ast.Attribute) and child.attr in {"all", "any", "max", "min"}
                     for child in ast.walk(node.test)):
@@ -484,7 +489,8 @@ class Module:
 
 
 def words(name):
-    return set(re.sub(r"([a-z])([A-Z])", r"\1_\2", name).lower().split("_"))
+    found = set(re.sub(r"([a-z])([A-Z])", r"\1_\2", name).lower().split("_"))
+    return found | {word[1:] for word in found if word[:1] in {"x", "y"}}  # Xtr, yte
 
 
 def says_train(name):
