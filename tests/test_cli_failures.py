@@ -74,7 +74,9 @@ class FailureTests(unittest.TestCase):
     def test_folder_without_access(self):
         data = self.root / "data"
         (data / "inner").mkdir(parents=True)
-        self.write("z.py", "import data\n" + LEAK)
+        self.write("a.py", "import data\ndata.load()\n" + LEAK)
+        (self.root / "later").mkdir()
+        self.write("later/b.py")
         denied = PermissionError(13, "Permission denied", str(data))
         stat, scandir = os.stat, os.scandir
 
@@ -94,7 +96,8 @@ class FailureTests(unittest.TestCase):
         with mock.patch("os.stat", no_stat), mock.patch("os.scandir", no_list):
             status, output, errors = self.run_main(self.root)
         self.assertEqual(status, 2)
-        self.assertIn("z.py:5:5: PG001", output)
+        self.assertIn("a.py:6:5: PG001", output)
+        self.assertIn("b.py:4:5: PG001", output)
         self.assertEqual(len(errors.splitlines()), 1, errors)
 
     def test_shell_command_continued_on_the_next_line(self):
