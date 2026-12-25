@@ -484,6 +484,29 @@ class HintTests(FixCase):
                 for word in words:
                     self.assertIn(word, hint)
 
+    def test_hints_that_would_have_misled(self):
+        for body, words, absent in (
+            # scale is a function: it cannot be fitted once and applied twice.
+            ("from sklearn.preprocessing import scale\nX = scale(X)\n" + SPLIT,
+             "one fitted StandardScaler()", "fitted scale"),
+            # The other columns must stay in the features.
+            ("X['a'] = StandardScaler().fit_transform(X[['a']])\ncross_val_score(m, X, y)\n",
+             "make_column_transformer((StandardScaler(), columns)", "pass it X[['a']]"),
+            ("X = pd.get_dummies(X)\ncross_val_score(m, X, y)\n",
+             "categorical columns)", "make_pipeline(OneHotEncoder"),
+            ("from sklearn.model_selection import GridSearchCV\nXs = StandardScaler().fit_transform(X)\n"
+             "GridSearchCV(LogisticRegression(), {'C': [1, 2]}).fit(Xs, y)\n",
+             "logisticregression__C", None),
+            ("X = X - X.mean()\n" + SPLIT, "a scaler in a Pipeline", "Imputer"),
+            ("X['a'] = X['a'].fillna(X['a'].mode()[0])\n" + SPLIT,
+             'strategy="most_frequent"', "scaler"),
+        ):
+            with self.subTest(body):
+                (hint,) = self.hints(body)
+                self.assertIn(words, hint)
+                if absent:
+                    self.assertNotIn(absent, hint)
+
     def test_every_rule_has_a_hint(self):
         from pipeguard.analyzer import Diagnostic
         from pipeguard.fixes import hint

@@ -913,6 +913,14 @@ def hint(source, finding):
     return advice or GENERIC.get(code, "")
 
 
+# Functions that fit and transform in one call, and the class that can do both separately.
+FUNCTION_CLASSES = {
+    "maxabs_scale": "MaxAbsScaler()", "minmax_scale": "MinMaxScaler()", "normalize": "Normalizer()",
+    "power_transform": "PowerTransformer()", "quantile_transform": "QuantileTransformer()",
+    "robust_scale": "RobustScaler()", "scale": "StandardScaler()",
+}
+
+
 def described(source, nodes):
     """The preprocessor call, its class or function name, its owner and its data as text."""
     calls = [node for node in nodes if isinstance(node, ast.Call)]
@@ -922,7 +930,8 @@ def described(source, nodes):
     if fit is None:
         function = calls[0].func if calls else None
         name = getattr(function, "attr", getattr(function, "id", ""))
-        return name, "", short(source, calls[0].args[0]) if calls and calls[0].args else ""
+        data = short(source, calls[0].args[0]) if calls and calls[0].args else ""
+        return name, FUNCTION_CLASSES.get(name, ""), data
     data = short(source, fit.args[0]) if fit.args else ""
     owner = fit.func.value
     if isinstance(owner, ast.Name):
@@ -938,8 +947,8 @@ def described(source, nodes):
 
 def encoder_hint(name):
     if name == "get_dummies":
-        return ('split first, then use OneHotEncoder(handle_unknown="ignore") fitted on the '
-                "training rows")
+        return ('split first, then use OneHotEncoder(handle_unknown="ignore") on the categorical '
+                "columns, fitted on the training rows")
     if name in {"LabelEncoder", "OrdinalEncoder"}:
         return ('split first, then use OrdinalEncoder(handle_unknown="use_encoded_value", '
                 "unknown_value=-1) fitted on the training rows")
@@ -950,6 +959,9 @@ def before_split_hint(source, _, nodes):
     name, owner, data = described(source, nodes)
     if encoder_hint(name):
         return encoder_hint(name)
+    if "[" in data:
+        return (f"split first, then call fit_transform of one {owner or name} on the training rows "
+                f"of {data} and transform on the test rows")
     if not owner.isidentifier():
         return (f"split {data or 'the data'} first, then keep one fitted {owner or name}: "
                 "fit_transform on the training part, transform on the test part")
@@ -969,7 +981,8 @@ def held_out_hint(source, finding, nodes):
 
 
 def statistic_hint(source, _, nodes):
-    node = nodes[0]
+    # In X.mode()[0] the statistic is the call, not the subscript around it.
+    node = next((node for node in nodes if isinstance(node, ast.Call)), nodes[0])
     text = short(source, node)
     if not isinstance(node, ast.Call) or not text:
         return ""
@@ -977,10 +990,17 @@ def statistic_hint(source, _, nodes):
     if method in {"qcut", "cut"}:
         return "split first, then use KBinsDiscretizer fitted on the training rows"
     advice = f"split first and compute {text} on the training rows only"
-    if method in IMPUTER_STRATEGIES:
+    position = (node.lineno, node.col_offset, node.end_col_offset)
+    fills = any(
+        isinstance(call, ast.Call) and getattr(call.func, "attr", "") == "fillna"
+        and position in {(child.lineno, child.col_offset, child.end_col_offset)
+                         for value in (*call.args, *(kw.value for kw in call.keywords))
+                         for child in ast.walk(value) if isinstance(child, ast.Call)}
+        for call in ast.walk(parse(source, "<source>")))
+    if fills and method in IMPUTER_STRATEGIES:
         advice += (f'; to fill missing values, SimpleImputer(strategy="{IMPUTER_STRATEGIES[method]}") '
                    "in a Pipeline does this")
-    elif method in {"min", "max", "std"}:
+    elif method in {"min", "max", "mean", "std"}:
         advice += "; to rescale, a scaler in a Pipeline does this"
     elif method in {"transform", "agg", "aggregate"}:
         advice += ", then map the group values onto both parts"
@@ -996,8 +1016,17 @@ def cross_validation_hint(source, _, nodes):
         owner = 'OrdinalEncoder(handle_unknown="use_encoded_value", unknown_value=-1)'
     if not owner:
         return ""
-    return (f"cross-validate make_pipeline({owner}, model) and pass it "
-            f"{data or 'the features'} without this step")
+    if "[" in data or name == "get_dummies":
+        columns = "categorical columns" if name == "get_dummies" else "columns"
+        step, data = f"make_column_transformer(({owner}, {columns}), remainder=\"passthrough\")", ""
+    else:
+        step = owner
+    advice = (f"cross-validate make_pipeline({step}, model) and pass it "
+              f"{data or 'the features'} without this step")
+    if re.search(r"SearchCV\s*\(", source):
+        advice += ('; a parameter search then needs the step name in its keys, as in '
+                   '"logisticregression__C"')
+    return advice
 
 
 def overlap_hint(source, finding, nodes):
