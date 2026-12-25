@@ -1,13 +1,25 @@
 """Track common data preparation operations without executing user code."""
 
 import ast
+from collections import deque
 from dataclasses import dataclass, field, replace
 from itertools import count
 import io
+import os
 from pathlib import Path
 import re
 import tokenize
 import warnings
+
+from .frameworks import (
+    KERAS_FIT_METHODS, KERAS_TRANSFORM_METHODS, PACKAGES, SOURCE_NAMES, Frameworks,
+)
+from .temporal import WINDOWS, TemporalRules
+from .entities import GroupLeakage
+from .classes import ClassAnalysis, ProjectClass
+from .learned import CALIBRATION, Flow, LearnedMixin
+from .trainscore import TrainingScores
+from .splits import FOLD_SPLITTERS, ManualSplits
 
 
 PREPROCESSOR_MODULES = {
@@ -41,11 +53,18 @@ LEGACY_MODULES = {
     "sklearn.cross_validation": "sklearn.model_selection",
     "sklearn.grid_search": "sklearn.model_selection",
 }
+NUMPY_STATISTICS = {
+    "amax", "amin", "average", "max", "mean", "median", "min", "percentile", "quantile", "std", "var",
+}
 # Methods that call a function on a frame, its columns or its groups.
 FRAME_CALLBACKS = {"apply", "transform", "agg", "aggregate"}
+# Iterating over these yields columns or groups of rows, not single rows.
+MANY_ROWS = {"groupby", "items", "iteritems", "transpose", "values"}
 CV_FUNCTIONS = {"cross_val_score", "cross_validate", "cross_val_predict"}
-CV_SEARCHES = {"sklearn.model_selection.GridSearchCV", "sklearn.model_selection.RandomizedSearchCV"}
-FIT_METHODS = {"fit", "fit_transform", "partial_fit"}
+CV_SEARCHES = {"sklearn.model_selection.GridSearchCV", "sklearn.model_selection.RandomizedSearchCV",
+               CALIBRATION}
+FIT_METHODS = {"fit", "fit_transform", "partial_fit"} | KERAS_FIT_METHODS
+TRANSFORM_METHODS = {"transform"} | KERAS_TRANSFORM_METHODS
 MODEL_FIT_METHODS = {"fit", "partial_fit", "fit_predict"}
 PREDICT_METHODS = {"predict", "predict_proba", "predict_log_proba", "decision_function"}
 EVALUATION_METHODS = PREDICT_METHODS | {"score"}
@@ -66,11 +85,6 @@ ROW_CHANGING = {
 }
 HELD_OUT = {"test", "validation", "with_test"}
 SPLIT_PARTITIONS = {"train", "test", "validation"}
-# Single holdout splitters: next(GroupShuffleSplit(...).split(X)) yields one split.
-HOLDOUT_SPLITTERS = {
-    f"sklearn.model_selection.{name}"
-    for name in ("ShuffleSplit", "StratifiedShuffleSplit", "GroupShuffleSplit")
-}
 MAX_HELPER_DEPTH = 8
 # Statements analyzed inside called functions, per top-level statement or uncalled
 # function and per scan, so call chains with large fan-out stay fast.
@@ -83,11 +97,17 @@ MAX_MODULES = 200
 EXTERNAL_PACKAGES = {
     "catboost", "imblearn", "keras", "lightgbm", "numpy", "pandas", "scipy", "sklearn",
     "tensorflow", "torch", "xgboost",
-}
+} | PACKAGES
+# Keys in the stored lineages of at least LARGE_LINEAGE keys: at most a few hundred MB.
+LARGE_LINEAGE = 1_000
+MAX_STORED_LINEAGE = 4_000_000
 PROJECT_MARKERS = ("pyproject.toml", "setup.py", "setup.cfg", ".git")
 MAX_PARENT_SEARCH = 5
 SUPPRESSION = re.compile(r"#\s*pipeguard:\s*ignore(?:\[([A-Za-z0-9,\s]*)\])?")
 RULE_CODE = re.compile(r"PG\d{3}")
+
+
+EMPTY = frozenset()
 
 
 @dataclass(frozen=True, order=True)
@@ -119,6 +139,77 @@ class Value:
     # A literal value, as (value,), when known; used for flags such as fit=True.
     constant: tuple = ()
 
+    @classmethod
+    def derived(cls, parts, lineages, fields):
+        """A value whose lineage is its own key and that of its parts, found when needed.
+
+        Most values are never asked for it, and storing it in all of them takes memory
+        that grows with the square of the length of a file.
+        """
+        value = object.__new__(cls)
+        value.__dict__.update(fields, parts=parts, lineages=lineages, visited=False)
+        return value
+
+    def __getattr__(self, name):
+        # Only called for attributes that are not set: the lineage of a derived value.
+        if name != "lineage" or "parts" not in self.__dict__:
+            raise AttributeError(name)
+        return self.lineages.store(self, self.collect(True))
+
+    def collect(self, keep):
+        """The lineage, from the closest ancestors that have one.
+
+        With keep, ancestors that an earlier search already passed store theirs.
+        """
+        found, seen, pending, known = {self.key}, set(), list(self.parts), []
+        while pending:
+            value = pending.pop()
+            if id(value) in seen:
+                continue
+            seen.add(id(value))
+            state = value.__dict__
+            if "lineage" in state:
+                known.append(state["lineage"])
+            elif state["visited"] and keep:
+                # Reached before, so likely again: from now on it ends the search.
+                known.append(value.lineages.store(value, value.collect(False)))
+            else:
+                state["visited"] = True
+                found.add(value.key)
+                pending.extend(value.parts)
+        if not known:
+            return frozenset(found)
+        return max(known, key=len).union(found, *known)
+
+
+class Lineages:
+    """The stored lineages of derived values. The oldest can be found again if dropped."""
+
+    def __init__(self):
+        self.large = deque()
+        self.size = 0
+
+    def store(self, value, lineage):
+        value.__dict__["lineage"] = lineage
+        if len(lineage) >= LARGE_LINEAGE:
+            self.large.append(value)
+            self.size += len(lineage)
+            while self.size > MAX_STORED_LINEAGE and len(self.large) > 1:
+                self.size -= len(self.large.popleft().__dict__.pop("lineage"))
+        return lineage
+
+
+def merged(own, sets):
+    """The union as a frozenset, without a copy when one of them holds all the others."""
+    if own:
+        sets.append(frozenset(own))
+    sets = [found for found in sets if found]
+    if not sets:
+        return EMPTY
+    largest = max(sets, key=len)
+    others = [found for found in sets if found is not largest and not found <= largest]
+    return largest.union(*others) if others else largest
+
 
 @dataclass
 class Group:
@@ -137,6 +228,9 @@ class Group:
     origin: object = None
     # Held-out rows carved from training data: repeated use there is model selection.
     validation: bool = False
+    # Loops around the split that give it other data or another seed each time.
+    loop_depth: int = 0
+    loops: tuple = ()
 
     @property
     def swapped(self):
@@ -169,6 +263,22 @@ def parse(source, filename):
         return ast.parse(source, filename=filename)
 
 
+def within_rows(axis):
+    """True if a literal axis reduces each row alone: 1, "columns", -1 or (1, 2) for images."""
+    if isinstance(axis, (ast.Tuple, ast.List)):
+        # (-2, -1) are the sides of an image; -2 alone is usually the rows of a table.
+        parts = [part.operand if negative(part) else part for part in axis.elts]
+        return bool(parts) and all(map(within_rows, parts))
+    if negative(axis):
+        return isinstance(axis.operand, ast.Constant) and axis.operand.value == 1
+    return isinstance(axis, ast.Constant) and (
+        axis.value == "columns" or type(axis.value) is int and axis.value > 0)
+
+
+def negative(node):
+    return isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub)
+
+
 @dataclass
 class Function:
     """A module-level function whose body can be analyzed at its call sites."""
@@ -186,6 +296,7 @@ class Frame:
     parameters: dict
     returns: list = field(default_factory=list)
     terminated: bool = False
+    number: int = 0  # tells calls of one function apart
 
 
 class Project:
@@ -193,10 +304,15 @@ class Project:
 
     def __init__(self, index_splits=()):
         self.keys = count()
+        self.lineages = Lineages()
+        self.flow = Flow()
         self.index_splits = frozenset(index_splits)
         self.modules: dict[Path, "Analyzer | None"] = {}
         self.suppressions: dict[str, dict] = {}
-        self.functions: dict[int, Function] = {}
+        self.functions: dict[int, "Function | ProjectClass"] = {}
+        self.instances: dict[int, object] = {}
+        # Values of names read before any assignment, such as built-in functions.
+        self.unassigned: set[int] = set()
         # Values naming a module file, and names imported relative to a package.
         self.module_values: dict[int, Path] = {}
         self.aliases: dict[int, tuple[Path, str]] = {}
@@ -220,7 +336,7 @@ class Project:
     def module_file(base, parts):
         candidate = base.joinpath(*parts)
         for path in (candidate.with_name(candidate.name + ".py"), candidate / "__init__.py"):
-            if path.is_file():
+            if os.path.isfile(path):  # False, not an error, in a folder without access
                 return path
         return None
 
@@ -233,7 +349,7 @@ class Project:
             found, base = None, origin.parent
             for _ in range(MAX_PARENT_SEARCH):
                 found = self.module_file(base, dotted.split("."))
-                if found or any((base / marker).exists() for marker in PROJECT_MARKERS):
+                if found or any(os.path.exists(base / marker) for marker in PROJECT_MARKERS):
                     break
                 if base.parent == base:
                     break
@@ -247,12 +363,12 @@ class Project:
             base = base.parent
         if not dotted:
             init = base / "__init__.py"
-            return init if init.is_file() else None
+            return init if os.path.isfile(init) else None
         return self.module_file(base, dotted.split("."))
 
     def load(self, path):
         """Analyze an imported project module once; None if it cannot be used."""
-        path = path.resolve()
+        path = Path(os.path.realpath(path))
         if path in self.modules:
             return self.modules[path]  # None while loading: a circular import
         if len(self.modules) >= MAX_MODULES:
@@ -279,11 +395,11 @@ class Project:
         return module
 
 
-class Analyzer(ast.NodeVisitor):
+class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMixin, ManualSplits, ast.NodeVisitor):
     def __init__(self, index_splits=(), *, project=None, path=None):
         self.project = project or Project(index_splits)
         # Imported modules report findings at their own path; the scanned file uses "".
-        self.path = Path(path).resolve() if path else None
+        self.path = Path(os.path.realpath(path)) if path else None
         self.file = "" if project is None else str(self.path)
         self.cell = 0
         self.index_splits = self.project.index_splits
@@ -293,7 +409,7 @@ class Analyzer(ast.NodeVisitor):
         self.fitted_inputs: dict[int, tuple[int, Value]] = {}
         # The expression each preprocessor was fitted on: enc.fit(df["c"]) and a later
         # enc.transform(df["c"]) evaluate df["c"] twice, as different values.
-        self.fitted_expressions: dict[int, str] = {}
+        self.fitted_expressions: dict[int, tuple] = {}
         self.cv_findings: dict[int, Diagnostic] = {}
         # Target encoder instances, the findings of their fits, and the column each
         # fitted result was written to, so dropping that column drops the fit.
@@ -303,10 +419,16 @@ class Analyzer(ast.NodeVisitor):
         self.overlaps: dict[int, Diagnostic] = {}
         self.trained_on: dict[int, frozenset[int]] = {}
         self.predictions: dict[int, int] = {}
+        self.same_models: dict[int, int] = {}  # the result of fit is the model itself
         self.groups: list[Group] = []
         self.held_out: dict[int, int] = {}
         self.parameters: frozenset[int] = frozenset()
         self.loop_depth = 0
+        # Loop variables standing for one record, such as one image, of the data built.
+        self.elements: frozenset[int] = frozenset()
+        self.loop_variables: frozenset[int] = frozenset()
+        self.row_numbers: set[int] = set()  # i in "for i in range(len(X))"
+        self.frame_lists: set[ast.AST] = set()
         self.next_key = self.project.keys
         self.module_bindings = self.bindings
         self.module_statement = None
@@ -318,6 +440,11 @@ class Analyzer(ast.NodeVisitor):
         self.deferred: list[Function] = []
         self.mutated: dict[int, Value] = {}
         self.pending_splits: dict[int, Value] = {}
+        self.start_frameworks()
+        self.temporal_setup()
+        self.init_entities()
+        self.scores = TrainingScores(self, self.location)
+        self.init_splits()
 
     def visit_Module(self, node):
         # Only directly declared module-level functions are eligible; nested
@@ -332,18 +459,18 @@ class Analyzer(ast.NodeVisitor):
               statistics=(), items=(), test_statistics=(), pieces=(), constant=()):
         parts = tuple(parts)
         key = next(self.next_key)
-        return Value(
-            key,
-            frozenset({key}).union(*(part.lineage for part in parts)),
-            frozenset(statistics).union(*(part.statistics for part in parts)),
-            frozenset(partitions).union(*(part.partitions for part in parts)),
-            qualified,
-            preprocessor,
-            tuple(items),
-            frozenset(test_statistics).union(*(part.test_statistics for part in parts)),
-            tuple(pieces),
-            constant,
-        )
+        self.record_value(key, parts, qualified, constant)
+        return Value.derived(parts, self.project.lineages, {
+            "key": key,
+            "statistics": merged(statistics, [part.statistics for part in parts]),
+            "partitions": merged(partitions, [part.partitions for part in parts]),
+            "qualified": qualified,
+            "preprocessor": preprocessor,
+            "items": tuple(items),
+            "test_statistics": merged(test_statistics, [part.test_statistics for part in parts]),
+            "pieces": tuple(pieces),
+            "constant": constant,
+        })
 
     def location(self, node, code, message):
         file = self.context_file()
@@ -360,7 +487,13 @@ class Analyzer(ast.NodeVisitor):
     def name(self, name):
         if name not in self.bindings:
             self.bindings[name] = self.value()
+            self.project.unassigned.add(self.bindings[name].key)
         return self.bindings[name]
+
+    def is_builtin(self, node, *names):
+        """True when node is one of these built-in functions, not a variable of that name."""
+        return (isinstance(node, ast.Name) and node.id in names
+                and self.name(node.id).key in self.project.unassigned)
 
     def visit_Import(self, node):
         for alias in node.names:
@@ -398,6 +531,7 @@ class Analyzer(ast.NodeVisitor):
 
     def visit_Assign(self, node):
         result = self.expression(node.value)
+        self.temporal_names(node.value, result)
         for target in node.targets:
             self.bind(target, result)
 
@@ -406,8 +540,9 @@ class Analyzer(ast.NodeVisitor):
             self.bind(node.target, self.expression(node.value))
 
     def visit_AugAssign(self, node):
-        self.bind(node.target, self.value((self.expression(node.target),
-                                          self.expression(node.value))))
+        result = self.value((self.expression(node.target), self.expression(node.value)))
+        self.temporal_names(ast.BinOp(node.target, node.op, node.value), result)
+        self.bind(node.target, result)
 
     def visit_Expr(self, node):
         self.expression(node.value)
@@ -417,6 +552,8 @@ class Analyzer(ast.NodeVisitor):
         if self.frames:
             self.frames[-1].returns.append(result)
             self.frames[-1].terminated = True
+        else:
+            self.use_states((result,))  # returned to unknown code
 
     def visit_Raise(self, node):
         self.generic_visit(node)
@@ -446,6 +583,25 @@ class Analyzer(ast.NodeVisitor):
         self.visit_block(node.orelse)
         frame.terminated = body_ends and frame.terminated
 
+    def visit_Match(self, node):
+        subject = self.expression(node.subject)
+        frame = self.frames[-1] if self.frames else None
+        ends = True
+        for case in node.cases:
+            for pattern in ast.walk(case.pattern):
+                if isinstance(pattern, (ast.MatchAs, ast.MatchStar)) and pattern.name:
+                    self.bindings[pattern.name] = self.value((subject,))
+            if case.guard is not None:
+                self.expression(case.guard)
+            self.visit_block(case.body)
+            if frame is not None:
+                ends, frame.terminated = ends and frame.terminated, False
+        if frame is not None:
+            # Without a final "case _:" no case may match.
+            pattern = node.cases[-1].pattern
+            frame.terminated = (ends and node.cases[-1].guard is None
+                                and isinstance(pattern, ast.MatchAs) and pattern.pattern is None)
+
     def truth(self, node):
         """True or False for a literal or a literal-valued parameter, otherwise None."""
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
@@ -458,6 +614,10 @@ class Analyzer(ast.NodeVisitor):
         if isinstance(node, ast.Name) and self.frames:
             value = self.frames[-1].parameters.get(node.id)
             if value is not None and self.bindings.get(node.id) is value and value.constant:
+                return bool(value.constant[0])
+        if isinstance(node, ast.Attribute) and self.frames:
+            value = self.constant_attribute(node)
+            if value is not None and value.constant:
                 return bool(value.constant[0])
         return None
 
@@ -490,15 +650,26 @@ class Analyzer(ast.NodeVisitor):
         self.expression(node)
 
     def visit_For(self, node):
+        depth, elements, variables = self.loop_depth, self.elements, self.loop_variables
         self.loop_depth += 1
+        self.enter_loop(node)
         try:
             # Loop variables are not bound to the iterable: an element of a
             # sequence of splits would otherwise mix every partition.
             self.expression(node.test if isinstance(node, ast.While) else node.iter)
+            if not isinstance(node, ast.While):
+                self.scores.iterate(node.target, node.iter)
+            if self.bind_folds(node):
+                self.loop_depth = depth
+            elif not isinstance(node, ast.While):
+                self.elements |= self.loop_elements([node])
+                self.loop_variables |= {self.name(name.id).key for name in ast.walk(node.target)
+                                        if isinstance(name, ast.Name)}
             self.visit_block(node.body)
             self.visit_block(node.orelse)
         finally:
-            self.loop_depth -= 1
+            self.loop_depth, self.elements, self.loop_variables = depth, elements, variables
+            self.leave_loop()
             if self.frames:
                 self.frames[-1].terminated = False  # the loop may not run
 
@@ -540,6 +711,10 @@ class Analyzer(ast.NodeVisitor):
         # A split of data passed in by a caller is usually a validation split.
         self.parameters = outer_parameters | keys
         self.defining = outer_defining or node
+        # A return in a function defined inside a followed call does not end that call.
+        frame = self.frames[-1] if self.frames else Frame(None, None, 0, {})
+        outer_flow, frame.returns, frame.terminated = (
+            (frame.returns, frame.terminated), [], False)
         try:
             for statement in node.body:
                 self.visit(statement)
@@ -547,6 +722,9 @@ class Analyzer(ast.NodeVisitor):
             self.bindings, self.fits = outer_bindings, outer_fits
             self.fitted_inputs, self.parameters = outer_fitted_inputs, outer_parameters
             self.defining = outer_defining
+            returned = frame.returns
+            frame.returns, frame.terminated = outer_flow
+        self.use_states(returned)  # returned to unknown code
 
     def function_for(self, callee, depth=0):
         """The project function a called value refers to, following imports."""
@@ -566,15 +744,19 @@ class Analyzer(ast.NodeVisitor):
             return None
         return module.function_for(module.module_bindings[name], depth + 1)
 
-    def call_function(self, callee, node, args, keywords):
+    def call_function(self, callee, node, args, keywords, function=None):
         """Analyze a project function's body with the caller's arguments.
 
         Returns None when the call cannot be followed, so the caller treats it as
         an opaque call.
         """
-        function = self.function_for(callee)
+        function = function or self.function_for(callee)
+        if function is None and callee.key in self.project.instances:
+            return self.call_object(callee, node, args, keywords)
         if function is None or self.project.exhausted:
             return None
+        if isinstance(function, ProjectClass):
+            return self.instantiate(function, node, args, keywords)
         if (len(self.frames) >= MAX_HELPER_DEPTH
                 or any(frame.function.node is function.node for frame in self.frames)):
             return None
@@ -618,8 +800,10 @@ class Analyzer(ast.NodeVisitor):
         if definition.kwarg is not None:
             bound[definition.kwarg.arg] = self.value(extra_keywords)
 
-        frame = Frame(function, self.location(node, "PG006", ""), self.loop_depth, bound)
+        frame = Frame(function, self.location(node, "PG006", ""), self.loop_depth, bound,
+                      number=next(self.next_key))
         self.called.add(function.node)
+        self.scores.followed.add(node)
         self.bindings = {**function.analyzer.module_bindings, **bound}
         self.cell = function.cell
         self.frames.append(frame)
@@ -643,11 +827,19 @@ class Analyzer(ast.NodeVisitor):
                 for name, binding in list(self.bindings.items()):
                     if binding is argument:
                         self.bindings[name] = latest
+        if self.project.instances and self.mutated:
+            # A method can also change data its object was given earlier.
+            for name, binding in self.bindings.items():
+                if binding.key in self.mutated:
+                    self.bindings[name] = self.latest(binding)
         return self.combine(frame.returns)
 
     def call_project_function(self, node, owner, callee, method, qualified, args, keywords):
         if owner is None:
             return self.call_function(callee, node, args, keywords)
+        result = self.call_method(node, owner, method, args, keywords)
+        if result is not None:
+            return result
         module = self.project.module_values.get(owner.key)
         if not qualified and module is None:
             return None  # a method of a local object, not a module function
@@ -659,7 +851,7 @@ class Analyzer(ast.NodeVisitor):
     def combine(self, returns):
         if not returns:
             return self.value()
-        if len(returns) == 1:
+        if len({result.key for result in returns}) == 1:
             return returns[0]
         sizes = {len(result.items) for result in returns}
         if len(sizes) == 1 and 0 not in sizes:
@@ -674,24 +866,30 @@ class Analyzer(ast.NodeVisitor):
             self.bindings[target.id] = value
         elif isinstance(target, (ast.Tuple, ast.List)):
             matched = len(target.elts) == len(value.items)
+            if not matched:
+                self.scores.unpacked.add(value.key)
             for index, element in enumerate(target.elts):
                 self.bind(element, value.items[index] if matched else value)
         elif isinstance(target, (ast.Subscript, ast.Attribute)):
-            base = target.value
-            while isinstance(base, (ast.Subscript, ast.Attribute)):
-                base = base.value
-            if isinstance(base, ast.Name):
-                original = self.name(base.id)
+            if self.store_attribute(target, value):
+                return
+            original = self.changed_object(target)
+            if original is not None:
                 column = self.column_name(target)
-                if column is not None:
+                if column is not None and self.target_fits:
                     # Only what this value adds: the frame's own lineage already holds
                     # fits written to other columns.
-                    for key in value.lineage - original.lineage:
-                        if self.fits.get(key, set()) & self.target_fits:
+                    for key in (value.lineage & self.fits.keys()) - original.lineage:
+                        if self.fits[key] & self.target_fits:
                             self.column_fits[key] = column
+                frame, value = self.temporal_assignment(target, original, value)
                 # Column assignment keeps the rows, so concatenated pieces survive.
-                updated = self.value((original, value), pieces=original.pieces)
+                updated = self.value((frame, value), pieces=original.pieces)
+                self.assign_column(target, original, value, updated)
                 self.mutated[original.key] = updated
+                if original.key in self.project.instances:
+                    self.project.instances[updated.key] = self.project.instances[original.key]
+                self.scores.assigned(target, original, updated, value)
                 for name, binding in self.bindings.items():
                     if binding is original:
                         self.bindings[name] = updated
@@ -728,55 +926,82 @@ class Analyzer(ast.NodeVisitor):
 
     def expression(self, node):
         if isinstance(node, ast.Name):
-            return self.name(node.id)
+            return self.scores.observe(node, self.name(node.id))
         if isinstance(node, ast.Constant):
             return self.value(constant=(node.value,))
         if isinstance(node, ast.Attribute):
             owner = self.expression(node.value)
+            result = self.instance_attribute(node, owner)
+            if result is not None:
+                return self.scores.observe(node, result)
             qualified = f"{owner.qualified}.{node.attr}" if owner.qualified else ""
             result = self.value((owner,), qualified=qualified)
+            self.project.flow.attributes[result.key] = node.attr
             if owner.key in self.project.module_values:
                 self.project.aliases[result.key] = (self.project.module_values[owner.key], node.attr)
-            return result
+            return self.scores.observe(node, self.temporal_attribute(node, result))
         if isinstance(node, ast.Call):
-            return self.call(node)
+            result = self.call(node)
+            owner = self.call_details.get(node, (None,))[0]
+            if owner is not None and not owner.qualified and owner.key in (
+                    self.project.flow.parents.get(result.key, ())):
+                self.project.flow.owners[result.key] = owner.key
+            self.note_entities(node, result)
+            return self.scores.observe(node, self.temporal_call(node, result))
+        if isinstance(node, ast.Dict):
+            return self.scores.observe(node, self.dictionary(node, self.temporal_dict(node)))
         if isinstance(node, ast.Subscript):
             owner = self.expression(node.value)
             if isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, int):
                 index = node.slice.value
                 if -len(owner.items) <= index < len(owner.items):
-                    return owner.items[index]
-            result = self.value((owner, self.expression(node.slice)))
+                    return self.scores.observe(node, owner.items[index])
+            index = self.expression(node.slice)
+            result = self.value((owner, index))
+            self.project.flow.owners[result.key] = owner.key
+            row = (index.items[0] if index.items else index).key
+            if row in self.elements & self.row_numbers:
+                self.elements |= {result.key}  # X[i], X.iloc[i] or X[i, :]
+            self.select(result, owner, index)
             kept = self.labels(node.slice)
             if kept is not None and isinstance(node.slice, (ast.List, ast.Tuple)):
                 result = self.without_columns(result, kept=kept)
+            result = self.temporal_subscript(node, owner, result)
             piece = self.positional_piece(node)
-            return replace(result, partitions=piece.partitions) if piece else result
+            result = replace(result, partitions=piece.partitions) if piece else result
+            return self.scores.observe(node, self.split_subscript(node, owner, index, result))
         if isinstance(node, (ast.List, ast.Tuple)):
             items = tuple(self.expression(element) for element in node.elts)
-            return self.value(items, items=items)
+            return self.scores.observe(node, self.value(items, items=items))
         if isinstance(node, ast.NamedExpr):
             value = self.expression(node.value)
             self.bind(node.target, value)
             return value
         if isinstance(node, ast.Lambda):
+            self.use_closure(node)
             return self.value()
         if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
             self.loop_depth += 1
+            elements = self.elements
+            if node not in self.frame_lists:
+                self.elements |= self.loop_elements(node.generators)
             try:
-                return self.value(self.expression(child) for child in ast.iter_child_nodes(node))
+                return self.scores.observe(
+                    node, self.value(self.expression(child) for child in ast.iter_child_nodes(node)))
             finally:
-                self.loop_depth -= 1
-        return self.value(self.expression(child) for child in ast.iter_child_nodes(node))
+                self.loop_depth, self.elements = self.loop_depth - 1, elements
+        return self.scores.observe(
+            node, self.value(self.expression(child) for child in ast.iter_child_nodes(node)))
 
     def positional_piece(self, node):
         """Return the first or last concatenated piece selected by frame[:n] or frame[n:]."""
         base = node.value
         if isinstance(base, ast.Attribute) and base.attr == "iloc":
             base = base.value
-        if not isinstance(base, ast.Name) or not isinstance(node.slice, ast.Slice):
+        stored = self.stored(base)
+        if stored is None or not isinstance(node.slice, ast.Slice):
             return None
-        pieces = self.name(base.id).pieces
+        pieces = stored.pieces
         bounds = node.slice
         if not pieces or bounds.step is not None:
             return None
@@ -796,35 +1021,56 @@ class Analyzer(ast.NodeVisitor):
         package = qualified.rpartition(".")[0]
         if package in LEGACY_MODULES:
             qualified = f"{LEGACY_MODULES[package]}.{qualified.rpartition('.')[2]}"
+        if qualified == "pandas.concat":
+            self.frame_lists.update(node.args[:1])
         args = [self.expression(arg) for arg in node.args]
         keywords = {kw.arg: self.expression(kw.value) for kw in node.keywords}
         if (owner and method in FRAME_CALLBACKS and node.args and isinstance(node.args[0], ast.Lambda)
                 and node.args[0].args.args and not self.keyword_in(node, "axis", (1, "columns"))):
             # df.apply(lambda x: x.fillna(x.median())): x stands for the frame's columns.
             function = node.args[0]
-            saved = self.bindings
-            self.bindings = {**saved, function.args.args[0].arg: owner}
+            saved, elements = self.bindings, self.elements
+            argument = owner
+            if method == "apply" and self.column_name(node.func.value) and (
+                    self.opener(node.func.value) != "groupby"):
+                # Series.apply passes single values, such as the list or image in each row.
+                argument = self.value((owner,))
+                self.elements |= {argument.key}
+            self.bindings = {**saved, function.args.args[0].arg: argument}
             try:
                 args[0] = self.expression(function.body)
             finally:
-                self.bindings = saved
+                self.bindings, self.elements = saved, elements
+        self.call_details[node] = (owner, method, qualified, args, keywords)
         parts = [*args, *keywords.values()]
+        self.check_groups(node, owner, method, qualified, args, keywords)
         if qualified == "sklearn.model_selection.train_test_split":
-            return self.split(args)
+            result = self.split(args)
+            if any(self.loop_variables & part.lineage for part in parts):
+                self.groups[-1].loop_depth = self.loop_depth
+                self.groups[-1].loops = tuple(self.loop_starts)
+            return result
         if qualified in self.index_splits:
             source = args[0] if args else keywords.get("X")
             return self.split([source]) if source is not None else self.value()
         result = self.call_project_function(node, owner, callee, method, qualified, args, keywords)
         if result is not None:
             return result
+        result = self.library_call(node, owner, callee, method, qualified, args, keywords, parts)
+        if result is not None:
+            return result
         if (isinstance(node.func, ast.Name) and node.func.id == "next" and not callee.qualified
                 and args and args[0].key in self.pending_splits):
             return self.split([self.pending_splits[args[0].key]])
-        if owner and method == "split" and owner.qualified in HOLDOUT_SPLITTERS:
+        if owner and method == "split" and owner.qualified in FOLD_SPLITTERS:
             source = args[0] if args else keywords.get("X")
             result = self.value(parts)
             if source is not None:
                 self.pending_splits[result.key] = source
+                self.note_folds(node, owner, result, source)
+            return result
+        result = self.framework_call(node, owner, callee, method, qualified, args, keywords)
+        if result is not None:
             return result
 
         package, _, member = qualified.rpartition(".")
@@ -842,6 +1088,10 @@ class Analyzer(ast.NodeVisitor):
                 result = self.statistic(node, f"{member}()", source, parts)
                 if result is not None:
                     return result
+        if package == "numpy" and member.removeprefix("nan") in NUMPY_STATISTICS:
+            result = self.numpy_statistic(node, member, args, keywords, parts)
+            if result is not None:
+                return result
         if package.split(".")[0] == "category_encoders" and member[:1].isupper():
             return self.value(preprocessor=True)
         if owner and method == "append" and len(args) == 1 and not keywords.get("axis"):
@@ -871,8 +1121,11 @@ class Analyzer(ast.NodeVisitor):
         if package.split(".")[0] == "imblearn" and member[:1].isupper():
             return self.value(parts, qualified=qualified)
         if package == "sklearn.model_selection":
-            if qualified in CV_SEARCHES or qualified in HOLDOUT_SPLITTERS:
-                return self.value(qualified=qualified)
+            if qualified in CV_SEARCHES or qualified in FOLD_SPLITTERS:
+                result = self.splitter(qualified, args, keywords)
+                if qualified in FOLD_SPLITTERS:
+                    self.note_splitter(node, qualified, result)
+                return result
             if member in CV_FUNCTIONS:
                 features = args[1] if len(args) > 1 else keywords.get("X")
                 self.check_cross_validation(features)
@@ -886,7 +1139,7 @@ class Analyzer(ast.NodeVisitor):
             return owner
 
         if package.startswith("sklearn.") and package.split(".")[1] in PREPROCESSOR_MODULES:
-            if member[:1].isupper() or member in PREPROCESSOR_FACTORIES:
+            if self.is_preprocessor(qualified) or member in PREPROCESSOR_FACTORIES:
                 instance = self.value(preprocessor=member not in STATELESS_PREPROCESSORS)
                 if member in TARGET_ENCODERS:
                     self.target_encoders.add(instance.key)
@@ -907,18 +1160,22 @@ class Analyzer(ast.NodeVisitor):
             if method in FIT_METHODS and source is not None:
                 # A named estimator also retains learned state after the call.
                 retains_state = method != "fit_transform" or not isinstance(node.func.value, ast.Call)
+                if owner.key in self.target_encoders and self.held_out_target(source):
+                    return self.value((source,)) if method == "fit_transform" else owner
                 transformed = self.fit(node, method, source, retains_state=retains_state)
                 if owner.key in self.target_encoders:
                     self.target_fits.update(self.fits.get(transformed.key, ()))
+                self.remember_fit(owner, method, source, transformed, retains_state)
                 self.fitted_inputs[owner.key] = (source.key, transformed)
                 self.fitted_expressions[owner.key] = self.expression_text(node, "X")
                 return transformed if method == "fit_transform" else owner
-            if method == "transform" and source is not None:
+            if method in TRANSFORM_METHODS and source is not None:
                 fitted = self.fitted_inputs.get(owner.key)
                 if fitted is not None:
                     fit_key, transformed = fitted
                     if (fit_key in source.lineage or source.key in transformed.lineage
-                            or self.fitted_expressions.get(owner.key) == self.expression_text(node, "X")):
+                            or self.same_expression(self.fitted_expressions.get(owner.key),
+                                                    self.expression_text(node, "X"))):
                         return self.value((source, transformed))
                 return self.value((source,))
 
@@ -930,13 +1187,15 @@ class Analyzer(ast.NodeVisitor):
             return result
 
         statistic = self.statistic_name(node, owner, method)
-        if statistic and not owner.qualified:
+        # df.rolling(7).mean() learns from earlier rows only. PG008 checks what windows can leak.
+        if statistic and not owner.qualified and self.opener(node.func.value) not in WINDOWS:
             result = self.statistic(node, statistic, owner, parts)
             if result is not None:
                 return result
 
         result = self.value(([owner] if owner else []) + parts)
         if owner and method == "drop":
+            self.drop_columns(node, owner, result, args, keywords)
             dropped = None
             for keyword in node.keywords:
                 if keyword.arg == "columns":
@@ -965,7 +1224,7 @@ class Analyzer(ast.NodeVisitor):
             self.evaluate_model(node, owner, method, source, result)
         if owner and owner.pieces and method not in ROW_CHANGING:
             result = replace(result, pieces=owner.pieces)
-        return result
+        return self.split_call(node, owner, method, args, parts, result) if owner else result
 
     @staticmethod
     def keyword_is(node, name, expected):
@@ -979,8 +1238,51 @@ class Analyzer(ast.NodeVisitor):
                    and not isinstance(kw.value.value, bool) and kw.value.value > limit
                    for kw in node.keywords)
 
+    def loop_elements(self, loops):
+        """The variables of loops over records; frames, columns and groups hold many rows."""
+        found = set()
+        for loop in loops:
+            if isinstance(loop.iter, (ast.List, ast.Tuple)) or (
+                    isinstance(loop.iter, ast.Name) and self.name(loop.iter.id).items):
+                continue
+            parts = list(ast.walk(loop.iter))
+            if any(isinstance(part, ast.Call) and isinstance(part.func, ast.Attribute)
+                   and part.func.attr in MANY_ROWS
+                   or isinstance(part, ast.Attribute) and part.attr in ("T", "columns")
+                   or isinstance(part, ast.Name) and self.opener(part) == "groupby"
+                   for part in parts):
+                continue
+            targets = {self.name(name.id).key for name in ast.walk(loop.target)
+                       if isinstance(name, ast.Name)}
+            self.row_numbers -= targets
+            if isinstance(loop.target, ast.Name) and ast.unparse(loop.iter).startswith("range(len("):
+                self.row_numbers |= targets
+            found |= targets
+        return found
+
+    def one_element(self, source):
+        """True for data made from one record of a loop: imread(path), but not df[column]."""
+        flow = self.project.flow
+        found, seen, pending = False, set(), [source.key]
+        while pending:
+            key = pending.pop()
+            if key in seen:
+                continue
+            seen.add(key)
+            if key in self.elements:
+                found = True
+            elif key in flow.reads:
+                return False  # a table read from one of several files
+            elif key in flow.owners:
+                pending.append(flow.owners[key])
+            else:
+                pending.extend(flow.parents.get(key, ()))
+        return found
+
     def statistic(self, node, statistic, source, parts):
         """A value carrying a cross-row statistic of source, or None if not reported."""
+        if self.elements and self.one_element(source):
+            return None
         # Training rows can still be split again, into fit and validation parts.
         if source.partitions & (SPLIT_PARTITIONS - {"train"}):
             return None
@@ -993,15 +1295,22 @@ class Analyzer(ast.NodeVisitor):
             diagnostic = self.location(
                 node, "PG003", f"{statistic} contributes a statistic computed before the split"
             )
-            return self.value((source, *parts), statistics=(diagnostic,))
+            self.learned_from[diagnostic] = source
+            result = self.value((source, *parts), statistics=(diagnostic,))
+            self.record_statistic(result, source, statistic, diagnostic)
+            return result
         return None
 
-    @staticmethod
-    def expression_text(node, keyword):
-        """The source expression of a call's first argument or keyword, for matching."""
+    def expression_text(self, node, keyword):
+        """The source expression of a call's first argument or keyword, for matching.
+
+        The same text in another function can name other data, so it includes the scope.
+        """
         argument = node.args[0] if node.args else next(
-            (kw.value for kw in node.keywords if kw.arg == keyword), None)
-        return ast.dump(argument) if argument is not None else None
+            (kw.value for kw in node.keywords if kw.arg == keyword or kw.arg in SOURCE_NAMES), None)
+        if argument is None:
+            return None
+        return (*self.expression_scope(argument), ast.dump(argument))
 
     @staticmethod
     def keyword_in(node, name, values):
@@ -1015,11 +1324,11 @@ class Analyzer(ast.NodeVisitor):
             return None
         if method in STATISTICS:
             # Reducing columns within a row does not learn across samples.
-            axis = next((kw.value for kw in node.keywords if kw.arg == "axis"), None)
+            axis = next((kw.value for kw in node.keywords if kw.arg in ("axis", "dim")), None)
             axis_position = 1 if method == "quantile" else 0
             if axis is None and method != "value_counts" and len(node.args) > axis_position:
                 axis = node.args[axis_position]
-            if isinstance(axis, ast.Constant) and axis.value in (1, "columns"):
+            if within_rows(axis):
                 return None
             return f".{method}()"
         if method in AGGREGATORS:
@@ -1031,14 +1340,27 @@ class Analyzer(ast.NodeVisitor):
                 return f'.{method}("{function.value}")'
         return None
 
+    def numpy_statistic(self, node, member, args, keywords, parts):
+        """np.mean(X), like X.mean(), unless it reduces each row or a literal."""
+        source = args[0] if args else keywords.get("a")
+        position = 2 if member.removeprefix("nan") in ("percentile", "quantile") else 1
+        axis = next((kw.value for kw in node.keywords if kw.arg == "axis"), None)
+        if axis is None and len(node.args) > position:
+            axis = node.args[position]
+        if source is None or source.constant or source.items or within_rows(axis):
+            return None
+        return self.statistic(node, f"np.{member}()", source, parts)
+
     def read(self, node, parts):
         path = node.args[0] if node.args else next(
-            (kw.value for kw in node.keywords if kw.arg in {"filepath_or_buffer", "path"}), None
+            (kw.value for kw in node.keywords if kw.arg in {"filepath_or_buffer", "path", "source"}), None
         )
         name = self.path_name(path)
         stem = name.replace("\\", "/").rsplit("/", 1)[-1].split(".")[0].lower()
         test_file = bool(stem) and TEST_FILE.search(stem) is not None
-        return self.value(parts, partitions=("test_file",) if test_file else ())
+        result = self.value(parts, partitions=("test_file",) if test_file else ())
+        self.project.flow.reads.add(result.key)
+        return result
 
     def path_name(self, node):
         """Best-effort final path component of a literal, f-string, join or Path."""
@@ -1071,16 +1393,35 @@ class Analyzer(ast.NodeVisitor):
             node, "PG005", f"{what} before the split; resample only the training data"
         )
 
+    @staticmethod
+    def is_preprocessor(qualified):
+        """True for the name of a scikit-learn class that transforms features."""
+        package, _, member = qualified.rpartition(".")
+        return (package.startswith("sklearn.") and package.split(".")[1] in PREPROCESSOR_MODULES
+                and member[:1].isupper())
+
     def model_identity(self, node, owner):
         """Identify a model by the variable it is reached through, if any."""
+        if owner.key in self.boosters:
+            return owner.key  # returned by xgb.train(...), not reached through xgb
         base = node.func.value
         while isinstance(base, (ast.Attribute, ast.Subscript)):
+            stored = self.stored(base)
+            if stored is not None:
+                # self.model, not self
+                return self.same_models.get(stored.key, stored.key)
             base = base.value
         if isinstance(base, ast.Name) and base.id in self.bindings:
-            return self.bindings[base.id].key
-        return owner.key
+            key = self.bindings[base.id].key
+            return self.same_models.get(key, key)
+        return self.same_models.get(owner.key, owner.key)
 
     def train_model(self, node, owner, result, source, keywords, parts):
+        identity = self.model_identity(node, owner)
+        if getattr(node.func, "attr", "") != "fit_predict" and result.key != identity:
+            self.same_models[result.key] = identity
+        self.decide_held(source, parts)
+        self.note_training((identity, result.key), source, keywords, parts)
         if source is not None:
             pure_test = "test" in source.partitions and not source.partitions & {"train", "validation"}
             for group in self.groups:
@@ -1090,7 +1431,7 @@ class Analyzer(ast.NodeVisitor):
                     group.test_fits.append(self.location(
                         node, "PG005", "fit trains a model on the held-out test partition"
                     ))
-            self.trained_on[self.model_identity(node, owner)] = source.lineage
+            self.trained_on[identity] = source.lineage
             self.trained_on[result.key] = source.lineage
         for name in EVALUATION_KEYWORDS & keywords.keys():
             if "test" in keywords[name].partitions:
@@ -1103,6 +1444,11 @@ class Analyzer(ast.NodeVisitor):
     def report_test_statistics(self, parts):
         for part in parts:
             self.diagnostics.update(part.test_statistics)
+
+    def held_out_target(self, value):
+        """True for y_test: labels encoded on their own teach the features nothing."""
+        held_out = value.lineage & self.held_out.keys()
+        return bool(held_out) and held_out <= self.target_parts
 
     def held_out_groups(self, value):
         return {self.held_out[key] for key in value.lineage if key in self.held_out}
@@ -1138,13 +1484,14 @@ class Analyzer(ast.NodeVisitor):
         changed = True
         while changed:
             changed = False
-            for group in self.groups:
+            for group in reversed(self.groups):  # a nested split comes after its outer one
                 if lineage & group.roots and not group.sources <= lineage:
                     lineage |= group.sources
                     changed = True
         return lineage
 
     def evaluate_metric(self, node, parts):
+        self.note_metric(parts)
         groups = set().union(*(self.held_out_groups(part) for part in parts))
         if not groups:
             return
@@ -1154,7 +1501,10 @@ class Analyzer(ast.NodeVisitor):
             self.record_event(self.groups[group_id], node, min(models) if models else None)
 
     def record_event(self, group, node, identity):
-        in_loop = self.loop_depth > 0
+        # A new split in each round of a loop is not evaluated repeatedly by that loop.
+        inside = tuple(self.loop_starts[:len(group.loops)]) == group.loops
+        outer = group.loop_depth if inside else 0
+        in_loop = self.loop_depth > outer
         site = self.location(node, "PG006", "")
         if self.frames:
             # Report where the repetition is visible: the outermost call, or the
@@ -1163,8 +1513,8 @@ class Analyzer(ast.NodeVisitor):
             positions.append((site, self.loop_depth))
             site = positions[0][0]
             if in_loop:
-                site = next(position for position, depth in positions if depth > 0)
-        group.events.append((site, identity, in_loop))
+                site = next(position for position, depth in positions if depth > outer)
+        group.events.append((site, self.evaluated_model(group, identity), in_loop))
 
     def fit(self, node, method, source, *, retains_state=False):
         transformed = self.value((source,))
@@ -1185,6 +1535,7 @@ class Analyzer(ast.NodeVisitor):
         return transformed
 
     def check_cross_validation(self, features):
+        self.decide_held(features)
         if features is not None:
             self.diagnostics.update(
                 self.cv_findings[key] for key in features.lineage if key in self.cv_findings
@@ -1193,8 +1544,15 @@ class Analyzer(ast.NodeVisitor):
                 self.overlaps[key] for key in features.lineage if key in self.overlaps
             )
             self.diagnostics.update(features.test_statistics)
+            self.check_statistics(features)
 
     def split(self, args):
+        if not args:
+            return self.value()  # train_test_split(**options)
+        future = self.later_rows(args[0]) if len(args) == 1 else []
+        if len(args) > 1:
+            self.temporal_features(*args[:2])
+            self.decide_held(args[0], args)
         items = []
         nested = any(source.partitions & {"train", "validation"} for source in args)
         held_out = "validation" if nested else "test"
@@ -1214,7 +1572,7 @@ class Analyzer(ast.NodeVisitor):
                 found = self.fits.get(key, ())
                 if target_only and key not in features:
                     found = [diagnostic for diagnostic in found if diagnostic not in self.target_fits]
-                self.diagnostics.update(found)
+                self.diagnostics.update(self.reported_fits(key, found))
                 if key in self.overlaps:
                     self.diagnostics.add(self.overlaps[key])
             self.diagnostics.update(source.statistics)
@@ -1226,7 +1584,13 @@ class Analyzer(ast.NodeVisitor):
                     group.train_roots.add(part.key)
                 if partition == held_out:
                     self.held_out[part.key] = len(self.groups) - 1
+                if target_only:
+                    self.target_parts.add(part.key)
                 items.append(part)
+        if len(args) == 1 and self.held_findings:
+            items = self.divide_held(args[0], items)
+        if future:
+            items = self.hold_findings(items, future)
         return self.value(items, items=items)
 
     def finish(self):
@@ -1245,6 +1609,8 @@ class Analyzer(ast.NodeVisitor):
                 self.project.budget = INLINE_BUDGET
                 self.cell = function.cell
                 self.analyze_body(function.node)
+        self.finish_temporal()
+        self.diagnostics.update(self.scores.finish())
         repeated, single = [], False
         for group in self.groups:
             if group.origin is not None and group.origin in self.called:

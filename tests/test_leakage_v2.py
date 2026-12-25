@@ -260,6 +260,108 @@ class SuppressionTests(unittest.TestCase):
         self.assertEqual(self.run_main(source, "--ignore", "PG6")[0], 2)
 
 
+class NumpyStatisticTests(unittest.TestCase):
+    def codes(self, expression):
+        return {code for _, code in findings(
+            "import numpy as np\nfrom sklearn.model_selection import train_test_split\n"
+            f"X = {expression}\ntrain, test = train_test_split(X)\n")}
+
+    def test_statistics_over_all_rows(self):
+        for expression in ("(X - np.mean(X, axis=0)) / np.std(X, axis=0)",
+                           "X.fillna(np.nanmedian(X))", "np.where(X > np.percentile(X, 99), 0, X)"):
+            with self.subTest(expression):
+                self.assertEqual(self.codes(expression), {"PG003"})
+
+    def test_values_within_a_row_or_a_literal_are_clean(self):
+        for expression in ("X / np.max(X, axis=1)", "X / np.mean(X, 1)", "X / np.max([1, 255])",
+                           "X / np.percentile(X, 50, 1)"):
+            with self.subTest(expression):
+                self.assertEqual(self.codes(expression), set())
+
+    def test_axes_within_one_image_or_series_are_clean(self):
+        for expression in ("X - X.mean(axis=(1, 2), keepdims=True)", "X / X.max(axis=-1)",
+                           "X / np.std(X, axis=(-2, -1), keepdims=True)", "X / X.std(axis=2)",
+                           "X - X.mean(dim=1)"):
+            with self.subTest(expression):
+                self.assertEqual(self.codes(expression), set())
+        for expression in ("X - X.mean(axis=(0, 1))", "X - np.mean(X, axis=(0, 2))",
+                           "X - X.mean(axis=-2)", "X / X.max(axis=0)"):
+            with self.subTest(expression):
+                self.assertEqual(self.codes(expression), {"PG003"})
+
+
+class SplitInLoopTests(unittest.TestCase):
+    MODEL = "    model = Ridge(a).fit(X_train, y_train)\n    print(model.score(X_test, y_test))\n"
+    PARTS = "    X_train, X_test, y_train, y_test = "
+
+    def codes(self, source):
+        return {code for _, code in findings(SPLIT + source)}
+
+    def test_new_held_out_rows_in_each_round(self):
+        for loop in ("for city in cities:\n    part = df[df.city == city]\n"
+                     f"{self.PARTS}split(part[cols], part.y)\n",
+                     f"for seed in range(5):\n{self.PARTS}split(X, y, random_state=seed)\n"):
+            with self.subTest(loop):
+                self.assertEqual(self.codes(loop + self.MODEL), set())
+
+    def test_repeated_use_of_the_same_rows(self):
+        seeded = f"for a in alphas:\n{self.PARTS}split(X, y, random_state=0)\n"
+        varying = f"for seed in range(5):\n{self.PARTS}split(X, y, random_state=seed)\n"
+        inner = "    for a in alphas:\n" + textwrap.indent(self.MODEL, "    ")
+        for source in (seeded + self.MODEL, varying + inner,
+                       varying + "for a in alphas:\n" + self.MODEL):
+            with self.subTest(source):
+                self.assertEqual(self.codes(source), {"PG006"})
+
+
+class RecordStatisticTests(unittest.TestCase):
+    """A statistic of one image, signal or list describes one row of the data built from it."""
+
+    HEAD = ("import cv2\nimport numpy as np\nimport pandas as pd\n"
+            "from sklearn.model_selection import cross_val_score, train_test_split\n"
+            "def features(image):\n    return [np.mean(image), image.std()]\n"
+            "def standardize(column):\n    return (column - column.mean()) / column.std()\n")
+
+    def codes(self, source):
+        return {code for _, code in findings(
+            self.HEAD + textwrap.dedent(source) + "train, test = train_test_split(X)\n")}
+
+    def test_records(self):
+        for source in (
+            "X = np.array([features(cv2.imread(path)) for path in paths])\n",
+            "X = np.array([[np.mean(s), s.max()] for s in signals])\n",
+            "X = np.stack([standardize(image) for image in images])\n",
+            "X = pd.DataFrame({'m': np.mean(row)} for row in df.values)\n",
+            "X = np.zeros((len(paths), 2))\n"
+            "for i, path in enumerate(paths):\n    X[i] = features(cv2.imread(path))\n",
+            "X['m'] = X['scores'].apply(lambda s: np.mean(s))\n",
+            "F = np.zeros(len(X))\nfor i in range(len(X)):\n    F[i] = np.mean(X[i, :])\nX = F\n",
+            "X = np.array([X.iloc[i].max() for i in range(len(X))])\n",
+        ):
+            with self.subTest(source):
+                self.assertEqual(self.codes(source), set())
+        self.assertEqual(findings(self.HEAD + "X = np.array([features(s) for s in signals])\n"
+                                  "print(cross_val_score(model, X, y))\n"), set())
+
+    def test_columns_frames_and_groups(self):
+        for source in (
+            "X = pd.concat([standardize(X[c]) for c in X.columns], axis=1)\n",
+            "X = X.fillna({c: X[c].median() for c in numeric})\n",
+            "for c in numeric:\n    X[c] = standardize(X[c])\n",
+            "for name, column in X.items():\n    X[name] = column.fillna(column.mean())\n",
+            "X = np.array([standardize(c) for c in X.T]).T\n",
+            "for c in cities:\n    X[c] = X.groupby(c)['y'].transform('mean')\n",
+            "X = pd.concat([f.fillna(f.mean()) for f in frames])\n",
+            "for f in (X, other):\n    X['a'] = f['a'].fillna(f['a'].mean())\n",
+            "X['m'] = X.groupby('city')['price'].apply(lambda s: s / s.mean())\n",
+            "X = X.apply(lambda c: c.fillna(c.mean()))\n",
+            "for i in range(len(names)):\n    X[names[i]] = standardize(X[names[i]])\n",
+            "for i in range(X.shape[1]):\n    X[:, i] = standardize(X[:, i])\n",
+        ):
+            with self.subTest(source):
+                self.assertEqual(self.codes(source), {"PG003"})
+
+
 class NotebookTests(unittest.TestCase):
     def test_non_python_notebooks_are_skipped(self):
         notebook = json.dumps({

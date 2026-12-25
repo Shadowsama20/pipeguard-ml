@@ -1,0 +1,135 @@
+name: Pipeguard
+description: Find data leakage in machine learning scripts and notebooks.
+branding:
+  icon: shield
+  color: blue
+
+inputs:
+  paths:
+    description: Files or directories to scan, one per line, relative to the repository root.
+    default: .
+  ignore:
+    description: Rule codes to skip, separated by spaces, for example "PG006 PG003".
+    default: ""
+  index-split:
+    description: Split helpers that return train and test indices, as module.function, separated by spaces.
+    default: ""
+  sarif-file:
+    description: Where to write the SARIF report.
+    default: pipeguard.sarif
+  upload-sarif:
+    description: >-
+      Set to "true" to show findings in GitHub code scanning. The job needs the
+      "security-events: write" permission.
+    default: "false"
+  category:
+    description: Code scanning category. Give each upload its own when one commit has several.
+    default: pipeguard
+  fail-on-findings:
+    description: >-
+      Set to "false" to pass when there are findings. Files that cannot be read or parsed
+      always fail the step.
+    default: "true"
+  python-version:
+    description: Python that runs Pipeguard. It parses the code with this version's syntax.
+    default: "3.13"
+
+outputs:
+  sarif-file:
+    description: Path of the SARIF report.
+    value: ${{ steps.scan.outputs.sarif-file }}
+  exit-code:
+    description: 0 for a clean scan, 1 for findings, 2 when a file could not be read or parsed.
+    value: ${{ steps.scan.outputs.exit-code }}
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      id: python
+      with:
+        python-version: ${{ inputs.python-version }}
+        # Leave the caller's own Python on PATH.
+        update-environment: false
+
+    # A separate environment keeps the caller's packages untouched. Python runs with -I, and
+    # pip's own child processes without PYTHONPATH and outside the scanned repository, so a
+    # json.py in that repository is never imported.
+    - name: Install Pipeguard
+      shell: bash
+      env:
+        PYTHON: ${{ steps.python.outputs.python-path }}
+        VENV: ${{ runner.temp }}/pipeguard-venv
+        SOURCE: ${{ github.action_path }}
+      run: |
+        unset PYTHONPATH
+        cd "$SOURCE"
+        "$PYTHON" -I -m venv "$VENV"
+        if [ -d "$VENV/Scripts" ]; then bin="$VENV/Scripts"; else bin="$VENV/bin"; fi
+        "$bin/python" -I -m pip install --quiet --disable-pip-version-check --no-deps "$SOURCE"
+
+    - name: Scan
+      id: scan
+      shell: bash
+      env:
+        VENV: ${{ runner.temp }}/pipeguard-venv
+        PATHS: ${{ inputs.paths }}
+        IGNORE: ${{ inputs.ignore }}
+        INDEX_SPLIT: ${{ inputs.index-split }}
+        SARIF_FILE: ${{ inputs.sarif-file }}
+      run: |
+        if [ -d "$VENV/Scripts" ]; then bin="$VENV/Scripts"; else bin="$VENV/bin"; fi
+        # Read words and lines explicitly, so that input is never expanded as a file pattern.
+        arguments=()
+        read -r -a words <<< "${IGNORE//$'\n'/ }"
+        for word in "${words[@]}"; do arguments+=(--ignore "$word"); done
+        read -r -a words <<< "${INDEX_SPLIT//$'\n'/ }"
+        for word in "${words[@]}"; do arguments+=(--index-split "$word"); done
+        arguments+=(--)
+        while IFS= read -r line; do
+          line="${line%$'\r'}"
+          if [ -n "$line" ]; then arguments+=("$line"); fi
+        done <<< "$PATHS"
+
+        mkdir -p "$(dirname -- "$SARIF_FILE")"
+        rm -f -- "$SARIF_FILE"
+        status=0
+        "$bin/python" -I -m pipeguard --format sarif "--output=$SARIF_FILE" "${arguments[@]}" || status=$?
+        if [ ! -s "$SARIF_FILE" ]; then
+          echo "::error::Pipeguard did not write a report; see the message above."
+          exit 2
+        fi
+        # The same findings for the job log. Errors were printed by the first run.
+        "$bin/python" -I -m pipeguard "${arguments[@]}" 2>/dev/null || true
+        echo "exit-code=$status" >> "$GITHUB_OUTPUT"
+        echo "sarif-file=${SARIF_FILE//[$'\r\n']/}" >> "$GITHUB_OUTPUT"
+
+    - name: Upload to code scanning
+      if: inputs.upload-sarif == 'true'
+      uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+      with:
+        sarif_file: ${{ steps.scan.outputs.sarif-file }}
+        category: ${{ inputs.category }}
+
+    # Last, so that findings are uploaded before the job fails.
+    - name: Report the result
+      shell: bash
+      env:
+        STATUS: ${{ steps.scan.outputs.exit-code }}
+        FAIL_ON_FINDINGS: ${{ inputs.fail-on-findings }}
+      run: |
+        case "$STATUS" in
+          0) echo "Pipeguard found no data leakage." ;;
+          1)
+            if [ "$FAIL_ON_FINDINGS" = "false" ]; then
+              echo "::warning::Pipeguard found possible data leakage."
+            else
+              echo "::error::Pipeguard found possible data leakage."
+              exit 1
+            fi
+            ;;
+          *)
+            echo "::error::Pipeguard could not read or parse every file; see the scan step."
+            exit 2
+            ;;
+        esac

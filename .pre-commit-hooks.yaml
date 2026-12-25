@@ -1,0 +1,8 @@
+- id: pipeguard
+  name: pipeguard
+  description: Find data leakage in machine learning scripts and notebooks.
+  entry: pipeguard
+  language: python
+  # Matched by extension: "types: python" also selects extensionless scripts,
+  # which the command rejects.
+  files: \.(py|ipynb)$
