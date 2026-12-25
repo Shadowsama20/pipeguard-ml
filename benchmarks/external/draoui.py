@@ -20,7 +20,8 @@ from pathlib import Path
 from pipeguard.cli import scan
 
 PREPROCESSING = {"PG001", "PG002", "PG003", "PG004"}
-OVERLAP = {"PG005"}
+OVERLAP = {"PG005", "PG007"}  # PG005 alone is reported too (PROTOCOL_0.2.md)
+UNLABELLED = ("PG006", "PG007", "PG008", "PG009")
 
 
 def wilson(successes, total, z=1.959964):
@@ -120,9 +121,9 @@ def run(dataset):
                 "errors": [error.replace(str(target), "notebook.py") for error in errors],
                 "pred_preprocessing": hit(PREPROCESSING, slice_lines) if slice_lines is not None else None,
                 "pred_overlap": hit(OVERLAP, slice_lines) if slice_lines is not None else None,
+                "pred_overlap_pg005": hit({"PG005"}, slice_lines) if slice_lines is not None else None,
                 "pred_preprocessing_file": hit(PREPROCESSING),
                 "pred_overlap_file": hit(OVERLAP),
-                "pg006": sum(code == "PG006" for _, code in found),
                 "leakcheck_preprocessing": other["preproc_LeakCheck"] == "True" if other else None,
                 "leakcheck_overlap": other["overlap_LeakCheck"] == "True" if other else None,
             })
@@ -147,17 +148,22 @@ def summarize(results, timings, dataset):
         "preprocessing_pair": score(sliced, "preprocessing", "pred_preprocessing"),
         "preprocessing_file": score(labelled, "preprocessing", "pred_preprocessing_file"),
         "overlap_pair": score(sliced, "overlap", "pred_overlap"),
+        "overlap_pair_pg005_alone": score(sliced, "overlap", "pred_overlap_pg005"),
         "overlap_pair_in_scope": score(
             [r for r in sliced if r["overlap_in_scope"] or not r["overlap"]], "overlap", "pred_overlap"),
         "overlap_file": score(labelled, "overlap", "pred_overlap_file"),
         "by_split": {},
-        "pg006_files": sum(1 for r in results if r["pg006"]),
+        "files_reporting": {
+            rule: sum(any(code == rule for _, code in r["findings"]) for r in results)
+            for rule in UNLABELLED
+        },
     }
     for split in ("dev", "test"):
         part = [r for r in sliced if r["split"] == split]
         summary["by_split"][split] = {
             "preprocessing_pair": score(part, "preprocessing", "pred_preprocessing"),
             "overlap_pair": score(part, "overlap", "pred_overlap"),
+            "overlap_pair_pg005_alone": score(part, "overlap", "pred_overlap_pg005"),
         }
     for source in ("kaggle", "github"):
         part = [r for r in sliced if r["source"] == source]
