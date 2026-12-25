@@ -8,11 +8,14 @@ Scanned code is never executed.
 
 import ast
 from collections import Counter
+import contextlib
 import difflib
+import functools
 import io
 import os
+from pathlib import Path
 import re
-import shutil
+import stat
 import sys
 import tempfile
 import tokenize
@@ -747,14 +750,14 @@ def imported_elsewhere(path):
     """True if another file of the project may import names from this one."""
     from .cli import directory_files  # cli imports this module
 
-    root = path.resolve().parent
+    root = Path(os.path.realpath(path)).parent
     for _ in range(5):
-        if any((root / marker).exists() for marker in (".git", "pyproject.toml", "setup.py", "setup.cfg")):
+        if any(os.path.exists(root / marker) for marker in (".git", "pyproject.toml", "setup.py", "setup.cfg")):
             break
         root = root.parent
     else:
-        root = path.resolve().parent
-    path = path.resolve()
+        root = Path(os.path.realpath(path)).parent
+    path = Path(os.path.realpath(path))
     # A package is imported by the name of its directory.
     name = re.escape(path.parent.name if path.stem == "__init__" else path.stem)
     statement = re.compile(
@@ -763,7 +766,7 @@ def imported_elsewhere(path):
         rf"\s*\([^)]*)(?<!\w){name}(?!\w)",
         re.MULTILINE)
     for other in directory_files(root, None):
-        if other.resolve() != path:
+        if os.path.realpath(other) != str(path):
             try:
                 text = other.read_text(encoding="utf-8", errors="replace")
                 if statement.search(re.sub(r"\\\n", " ", text)):
@@ -827,7 +830,7 @@ def read(path):
 
 def write_atomically(path, old, new):
     """Replace a file in one step, so an interruption leaves the old or the new version."""
-    path = path.resolve()  # keep a symbolic link and change the file it points to
+    path = Path(os.path.realpath(path))  # keep a symbolic link and change the file it points to
     if not os.access(path, os.W_OK):
         raise PermissionError(f"{path}: not writable")
     handle, temporary = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
@@ -836,17 +839,17 @@ def write_atomically(path, old, new):
             stream.write(new)
             stream.flush()
             os.fsync(stream.fileno())
-        shutil.copymode(path, temporary)
+        status = path.stat()
         if hasattr(os, "chown"):
-            try:
-                os.chown(temporary, path.stat().st_uid, path.stat().st_gid)
-            except PermissionError:
-                pass  # only a privileged user can keep another owner
+            with contextlib.suppress(OSError):  # only a privileged user can keep another owner
+                os.chown(temporary, status.st_uid, status.st_gid)
+        os.chmod(temporary, stat.S_IMODE(status.st_mode))
         if path.read_bytes() != old:
             raise ValueError(f"{path}: changed while it was being fixed; nothing was written")
         os.replace(temporary, path)
     except BaseException:
-        os.unlink(temporary)
+        with contextlib.suppress(OSError):
+            os.unlink(temporary)
         raise
 
 
@@ -901,8 +904,34 @@ GENERIC = {
 IMPUTER_STRATEGIES = {"mean": "mean", "median": "median", "mode": "most_frequent"}
 
 
+@functools.lru_cache(maxsize=1)
+def outline(source):
+    """Calls and subscripts by position, and the first call assigned to each name.
+
+    Kept between calls because the findings of a file are explained one after another.
+    """
+    positions, assigned = {}, {}
+    for node in ast.walk(parse(source, "<source>")):
+        if isinstance(node, (ast.Call, ast.Subscript)):
+            positions.setdefault((node.lineno, node.col_offset + 1), []).append(node)
+        elif isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    assigned.setdefault(target.id, node.value)
+    return positions, assigned
+
+
+@functools.lru_cache(maxsize=1)
+def encoded_lines(source):
+    return [line.encode("utf-8") for line in LINE.findall(source)]
+
+
 def short(source, node):
-    text = " ".join((ast.get_source_segment(source, node) or "").split())
+    # Like ast.get_source_segment, which splits the whole source for each node.
+    parts = encoded_lines(source)[node.lineno - 1:node.end_lineno]
+    parts[-1] = parts[-1][:node.end_col_offset]
+    parts[0] = parts[0][node.col_offset:]
+    text = " ".join(b"".join(parts).decode("utf-8").split())
     return text if 0 < len(text) <= 60 else ""
 
 
@@ -910,9 +939,7 @@ def hint(source, finding):
     """Specific advice for one finding, or "" for an unknown rule."""
     code = finding.code
     try:
-        tree = parse(source, "<source>")
-        nodes = [node for node in ast.walk(tree) if isinstance(node, (ast.Call, ast.Subscript))
-                 and (node.lineno, node.col_offset + 1) == (finding.line, finding.column)]
+        nodes = outline(source)[0].get((finding.line, finding.column))
         advice = SPECIFIC[code](source, finding, nodes) if code in SPECIFIC and nodes else ""
     except (SyntaxError, ValueError, RecursionError):
         advice = ""
@@ -941,12 +968,9 @@ def described(source, nodes):
     data = short(source, fit.args[0]) if fit.args else ""
     owner = fit.func.value
     if isinstance(owner, ast.Name):
-        for node in ast.walk(parse(source, "<source>")):
-            if (isinstance(node, ast.Assign) and isinstance(node.value, ast.Call)
-                    and any(isinstance(t, ast.Name) and t.id == owner.id for t in node.targets)):
-                function = node.value.func
-                return getattr(function, "attr", getattr(function, "id", "")), owner.id, data
-        return "", owner.id, data
+        created = outline(source)[1].get(owner.id)
+        function = created.func if created is not None else None
+        return getattr(function, "attr", getattr(function, "id", "")), owner.id, data
     function = owner.func if isinstance(owner, ast.Call) else None
     return getattr(function, "attr", getattr(function, "id", "")), short(source, owner), data
 

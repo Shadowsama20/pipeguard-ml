@@ -156,9 +156,13 @@ class GroupLeakage:
     def group_site(self, node, message):
         return self.location(node, "PG009", message)
 
+    @staticmethod
+    def site_key(diagnostic):
+        return diagnostic.path, diagnostic.cell, diagnostic.line, diagnostic.column
+
     def report_group(self, diagnostic):
         """Report each split once, whichever sign of groups was found first."""
-        site = (diagnostic.path, diagnostic.cell, diagnostic.line, diagnostic.column)
+        site = self.site_key(diagnostic)
         if site not in self.group_sites:
             self.group_sites.add(site)
             self.diagnostics.add(diagnostic)
@@ -201,6 +205,8 @@ class GroupLeakage:
 
     def compare_splits(self, row, group):
         row_keys, row_lineage, row_path, site = row
+        if self.site_key(site) in self.group_sites:
+            return  # reported already
         group_keys, group_lineage, group_path = group
         # One must be derived from the other; two frames built from one source are unclear.
         if not (row_keys & group_lineage or group_keys & row_lineage):

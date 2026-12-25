@@ -11,7 +11,7 @@ python -m pip install .
 pipeguard train.py notebooks/
 ```
 
-From the checkout you can also run `python -m pipeguard train.py` without installing. Directory inputs are scanned recursively. The CLI exits with 0 for a clean scan, 1 for findings, and 2 for input or parse errors, including files nested too deeply to analyze; other files are still scanned. Findings include the file, line, column, and rule code. Notebook findings also include the one-based cell number, counting Markdown cells. A finding inside another project file names the file and line where the scan entered it; see [Functions and imports](#functions-and-imports).
+From the checkout you can also run `python -m pipeguard train.py` without installing. Directory inputs are scanned recursively. The CLI exits with 0 for a clean scan, 1 for findings, and 2 for input or parse errors, including files too large or nested too deeply to analyze and folders it cannot read; everything else is still scanned. Findings include the file, line, column, and rule code. Notebook findings also include the one-based cell number, counting Markdown cells. A finding inside another project file names the file and line where the scan entered it; see [Functions and imports](#functions-and-imports).
 
 The distribution name is `pipeguard-ml`. The installed command is `pipeguard`. PyPI also has an unrelated package named `pipeguard`, which uses the same command and import name, so do not install both in one environment.
 

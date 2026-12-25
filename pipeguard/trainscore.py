@@ -402,7 +402,7 @@ class TrainingScores:
     def predicted(self, node):
         """Keys of the predictions an expression holds."""
         value = self.observed.get(node)
-        if value is None:
+        if value is None or not self.predictions:
             return set()
         keys = value.lineage & self.predictions.keys()
         if not keys:
@@ -604,7 +604,7 @@ class TrainingScores:
         if self.root(value.key) in self.records:
             self.records[reference] = self.records[self.root(value.key)]
         column = target.attr if isinstance(target, ast.Attribute) else self.analyzer.column_name(target)
-        keys = value.lineage & self.predictions.keys()
+        keys = value.lineage & self.predictions.keys() if self.predictions else set()
         if column is not None and (keys or self.in_columns):
             keys -= set().union(*(self.predictions[key].inputs for key in keys))
             self.columns[self.root(original.key), column] = keys

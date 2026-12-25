@@ -1,6 +1,8 @@
 """Command-line entry point and source loading."""
 
 import argparse
+import contextlib
+import gc
 import json
 import os
 from pathlib import Path
@@ -19,6 +21,8 @@ SUFFIXES = {".py", ".ipynb"}
 SKIP_DIRECTORIES = {"__pycache__", "build", "dist", "node_modules", "venv"}
 PYTHON_CELL_MAGICS = {"capture", "debug", "prun", "time", "timeit"}
 LINE_MAGIC = re.compile(r"^( *)(?:%[^%]|!|\?)")
+# files = !ls and rows = %sql ... assign a value that only IPython knows.
+ASSIGNED_MAGIC = re.compile(r"^( *\w+(?: *, *\w+)* *= *)[%!]")
 
 
 def python_notebook(notebook):
@@ -35,11 +39,18 @@ def python_notebook(notebook):
 
 def sources(path):
     if path.suffix == ".py":
-        with tokenize.open(path) as handle:
+        try:
+            handle = tokenize.open(path)
+        except LookupError as error:  # a codec that does not decode text, such as hex
+            raise ValueError(str(error)) from error
+        with handle:
             yield 0, handle.read()
         return
 
-    notebook = json.loads(path.read_text(encoding="utf-8-sig"))
+    try:
+        notebook = json.loads(path.read_text(encoding="utf-8-sig"))
+    except RecursionError as error:
+        raise ValueError("too deeply nested to parse") from error
     if not isinstance(notebook, dict) or not isinstance(notebook.get("cells"), list):
         raise ValueError("expected a notebook with a cells array")
     if not python_notebook(notebook):
@@ -65,30 +76,32 @@ def sources(path):
                 else:
                     lines[index] = "\n"
             break
+        continued = False
         for index, line in enumerate(lines):
-            match = LINE_MAGIC.match(line)
+            match = None if continued else LINE_MAGIC.match(line) or ASSIGNED_MAGIC.match(line)
             if match:
-                lines[index] = f"{match[1]}pass\n"
+                lines[index] = f"{match[1]}{'object()' if '=' in match[1] else 'pass'}\n"
+            elif continued:
+                lines[index] = "\n"
+            # A backslash carries !pip install over to the next line.
+            continued = (match or continued) and line.rstrip("\r\n").endswith("\\")
         yield number, "".join(lines)
 
 
-def discover(paths):
+def discover(paths, onerror):
+    """The files to scan; onerror is called with the error for each unreadable folder."""
     seen = set()
-
-    def fail(error):
-        raise error
-
     for path in paths:
-        if path.is_dir():
-            candidates = directory_files(path, fail)
-        elif not path.is_file():
+        if os.path.isdir(path):
+            candidates = directory_files(path, onerror)
+        elif not os.path.isfile(path):
             raise ValueError(f"{path} does not exist or is not a regular file")
         elif path.suffix not in SUFFIXES:
             raise ValueError(f"{path} must end in .py or .ipynb")
         else:
             candidates = (path,)
         for candidate in candidates:
-            resolved = candidate.resolve()
+            resolved = os.path.realpath(candidate)
             if resolved not in seen:
                 seen.add(resolved)
                 yield candidate
@@ -100,7 +113,32 @@ def directory_files(path, onerror):
                          and not name.startswith("."))
         for name in sorted(files):
             if Path(name).suffix in SUFFIXES and not name.startswith("."):
-                yield Path(root) / name
+                file = Path(root) / name
+                # Reading a named pipe would wait forever. A dangling link is an error.
+                if os.path.isfile(file) or not os.path.exists(file):
+                    yield file
+
+
+@contextlib.contextmanager
+def collector_paused():
+    """Search for reference cycles after a file, not during it.
+
+    An analysis keeps nearly all its objects until the end, so looking for garbage
+    among them again and again took a third of the time.
+    """
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        yield
+    finally:
+        if enabled:
+            gc.enable()
+            gc.collect(0)
+
+
+@collector_paused()
+def internal_error(error):
+    return f"not fully analyzed, internal error in pipeguard: {type(error).__name__}: {error}"
 
 
 def scan(path, index_splits=(), source=None):
@@ -138,6 +176,14 @@ def scan(path, index_splits=(), source=None):
                 errors.append(f"{prefix}: too deeply nested to analyze")
                 complete = False
                 break
+            except MemoryError:
+                errors.append(f"{prefix}: too large to analyze")
+                complete = False
+                break
+            except Exception as error:  # a bug here must not hide the other files' findings
+                errors.append(f"{prefix}: {internal_error(error)}")
+                complete = False
+                break
     except (OSError, ValueError, SyntaxError) as error:
         errors.append(f"{path}: {error}")
         complete = False
@@ -148,6 +194,11 @@ def scan(path, index_splits=(), source=None):
         except RecursionError:
             # Bodies never called are only analyzed here.
             errors.append(f"{path}: too deeply nested to analyze")
+        except MemoryError:
+            errors.append(f"{path}: too large to analyze")
+        except Exception as error:
+            errors.append(f"{path}: {internal_error(error)}")
+
     def suppressed(diagnostic):
         # Findings in imported modules follow the comments in those modules.
         lines = (analyzer.project.suppressions.get(diagnostic.path, {})
@@ -187,6 +238,21 @@ def text_lines(path, diagnostics, hints):
 
 
 def main(argv=None):
+    try:
+        status = run(argv)
+        sys.stdout.flush()
+        return status
+    except OSError as error:
+        # The report could not be written; without output, the reader closed the pipe.
+        if not isinstance(error, BrokenPipeError):
+            print(error, file=sys.stderr)
+        # Python flushes standard output again on exit.
+        with contextlib.suppress(OSError, ValueError):
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return 2
+
+
+def run(argv):
     parser = argparse.ArgumentParser(description="Find ML preprocessing data leakage.")
     parser.add_argument("paths", type=Path, nargs="+", help="Python files, notebooks, or directories")
     parser.add_argument(
@@ -224,19 +290,33 @@ def main(argv=None):
     if any("." not in name or not all(part.isidentifier() for part in name.split("."))
            for name in options.index_split):
         parser.error("--index-split requires a fully qualified module and function")
+    if not options.diff and hasattr(sys.stdout, "reconfigure"):
+        # File and column names may not exist in the encoding of the terminal.
+        sys.stdout.reconfigure(errors="backslashreplace")
     status = 0
     # Text goes to the terminal file by file; other reports are written once complete.
     stream = options.format == "text" and not options.output
-    results, problems = [], []
+    results, problems, unreadable = [], [], []
+
+    def folder_error(error):
+        print(error, file=sys.stderr)
+        unreadable.append(str(error))
+
     try:
-        for path in discover(options.paths):
+        for path in discover(options.paths, folder_error):
             def check(source=None):
                 diagnostics, errors = scan(path, options.index_split, source)
                 return [d for d in diagnostics if d.code not in ignored], errors
 
             diagnostics, errors = check()
             if diagnostics and (options.fix or options.diff):
-                fixed = fix_file(path, check, write=options.fix)
+                fixed = []
+                try:
+                    fixed = fix_file(path, check, write=options.fix)
+                except BrokenPipeError:
+                    raise
+                except OSError as error:
+                    errors.append(f"{path}: not fixed: {error}")
                 if fixed:
                     print(f"{path}: {'fixed' if options.fix else 'can fix'} {len(fixed)} "
                           f"finding{'s' * (len(fixed) > 1)} ({', '.join(fixed)})", file=sys.stderr)
@@ -250,9 +330,14 @@ def main(argv=None):
             for error in errors:
                 print(error, file=sys.stderr)
             status = max(status, 2 if errors else int(bool(diagnostics)))
+    except BrokenPipeError:
+        raise
     except (OSError, ValueError) as error:
         print(error, file=sys.stderr)
         problems.append(str(error))
+        status = 2
+    if unreadable:
+        problems += unreadable
         status = 2
     if stream:
         return status

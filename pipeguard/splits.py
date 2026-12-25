@@ -90,8 +90,8 @@ class ManualSplits:
         # Keys of target encoder fits kept in a part's lineage until it is known
         # whether the encoded column is a feature.
         self.split_targets: set[int] = set()
-        # The lineage each reported statistic was computed on.
-        self.learned_from: dict[object, frozenset] = {}
+        # The value each reported statistic was computed on.
+        self.learned_from: dict[object, object] = {}
         self.single_splitters: set[int] = set()
         self.fold_sources: dict[int, object] = {}
         # The splitter and the data of each .split() result, also by its call node.
@@ -332,7 +332,8 @@ class ManualSplits:
                     source, partitions=source.partitions - {"train"},
                     lineage=source.lineage - roots,
                     statistics=frozenset(found for found in source.statistics
-                                         if not self.learned_from.get(found, frozenset()) & roots))
+                                         if found not in self.learned_from
+                                         or not self.learned_from[found].lineage & roots))
         return source
 
     def report_split(self, source, target=False, trains=True):
@@ -546,9 +547,11 @@ def plan_splits(analyzer):
             for second in ordered[position + 1:]:
                 if touching(first, second):
                     members.join((base, first), (base, second))
-    parts = defaultdict(set)
+    parts, pieces = defaultdict(set), defaultdict(list)
     for candidate in candidates.values():
-        parts[members.find(candidate.id)].add(candidate.id)
+        member = members.find(candidate.id)
+        parts[member].add(candidate.id)
+        pieces[member].append(candidate)
     parts = {member: ids for member, ids in parts.items() if len(ids) > 1}
     if not parts:
         return {}
@@ -599,8 +602,7 @@ def plan_splits(analyzer):
     for member, items in parts.items():
         group = groups.find(member)
         first = next(iter(items))[1]
-        sampled = next((c for c in candidates.values()
-                        if c.id in items and c.segment[0] == "sample"), None)
+        sampled = next((c for c in pieces[member] if c.segment[0] == "sample"), None)
         sources = trained.get(member) or (
             {item for item in items & everything} if group in confirmed else set())
         roles, held_only = {}, False
@@ -631,8 +633,8 @@ def plan_splits(analyzer):
             if monitored or middle or opening:
                 roles[item] = "validation"
         roles.update({item: "train" for item in sources})
-        varying = any(c.varying for c in candidates.values() if c.id in items)
-        for candidate in candidates.values():
+        varying = any(c.varying for c in pieces[member])
+        for candidate in pieces[member]:
             if candidate.id in roles:
                 plan[candidate.site] = Part(
                     numbers.setdefault(member, len(numbers)),
