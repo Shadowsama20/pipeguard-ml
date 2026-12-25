@@ -20,13 +20,15 @@ class UnusualCodeTests(unittest.TestCase):
         X_train, X_test = train_test_split()
         """), set())
 
-    def test_split_names_read_before_assignment(self):
+    def test_len_is_known_at_module_level(self):
         # len(df) is a number, even though df holds a lag filled from later rows.
         self.assertEqual(findings("""
         df["lag"] = df["sales"].shift(1)
         df.fillna(method="bfill", inplace=True)
         order = np.random.permutation(len(df))
-        model.fit(X[order[200:]], y[order[200:]])
+        test, train = order[:200], order[200:]
+        model.fit(X[train], y[train])
+        print(model.score(X[test], y[test]))
         """), set())
 
 

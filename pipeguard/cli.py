@@ -1,6 +1,7 @@
 """Command-line entry point and source loading."""
 
 import argparse
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -35,11 +36,18 @@ def python_notebook(notebook):
 
 def sources(path):
     if path.suffix == ".py":
-        with tokenize.open(path) as handle:
+        try:
+            handle = tokenize.open(path)
+        except LookupError as error:  # a codec that does not decode text, such as hex
+            raise ValueError(str(error)) from error
+        with handle:
             yield 0, handle.read()
         return
 
-    notebook = json.loads(path.read_text(encoding="utf-8-sig"))
+    try:
+        notebook = json.loads(path.read_text(encoding="utf-8-sig"))
+    except RecursionError as error:
+        raise ValueError("too deeply nested to parse") from error
     if not isinstance(notebook, dict) or not isinstance(notebook.get("cells"), list):
         raise ValueError("expected a notebook with a cells array")
     if not python_notebook(notebook):
@@ -65,10 +73,15 @@ def sources(path):
                 else:
                     lines[index] = "\n"
             break
+        continued = False
         for index, line in enumerate(lines):
-            match = LINE_MAGIC.match(line)
+            match = None if continued else LINE_MAGIC.match(line)
             if match:
                 lines[index] = f"{match[1]}pass\n"
+            elif continued:
+                lines[index] = "\n"
+            # A backslash carries !pip install over to the next line.
+            continued = (match or continued) and line.rstrip("\r\n").endswith("\\")
         yield number, "".join(lines)
 
 
@@ -88,7 +101,7 @@ def discover(paths):
         else:
             candidates = (path,)
         for candidate in candidates:
-            resolved = candidate.resolve()
+            resolved = os.path.realpath(candidate)
             if resolved not in seen:
                 seen.add(resolved)
                 yield candidate
@@ -100,7 +113,10 @@ def directory_files(path, onerror):
                          and not name.startswith("."))
         for name in sorted(files):
             if Path(name).suffix in SUFFIXES and not name.startswith("."):
-                yield Path(root) / name
+                file = Path(root) / name
+                # Reading a named pipe would wait forever. A dangling link is an error.
+                if file.is_file() or not os.path.exists(file):
+                    yield file
 
 
 def scan(path, index_splits=(), source=None):
@@ -187,6 +203,21 @@ def text_lines(path, diagnostics, hints):
 
 
 def main(argv=None):
+    try:
+        status = run(argv)
+        sys.stdout.flush()
+        return status
+    except OSError as error:
+        # The report could not be written; without output, the reader closed the pipe.
+        if not isinstance(error, BrokenPipeError):
+            print(error, file=sys.stderr)
+        # Python flushes standard output again on exit.
+        with contextlib.suppress(OSError, ValueError):
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return 2
+
+
+def run(argv):
     parser = argparse.ArgumentParser(description="Find ML preprocessing data leakage.")
     parser.add_argument("paths", type=Path, nargs="+", help="Python files, notebooks, or directories")
     parser.add_argument(
@@ -223,6 +254,9 @@ def main(argv=None):
     if any("." not in name or not all(part.isidentifier() for part in name.split("."))
            for name in options.index_split):
         parser.error("--index-split requires a fully qualified module and function")
+    if not options.diff and hasattr(sys.stdout, "reconfigure"):
+        # File and column names may not exist in the encoding of the terminal.
+        sys.stdout.reconfigure(errors="backslashreplace")
     status = 0
     # Text goes to the terminal file by file; other reports are written once complete.
     stream = options.format == "text" and not options.output
@@ -235,7 +269,13 @@ def main(argv=None):
 
             diagnostics, errors = check()
             if diagnostics and (options.fix or options.diff):
-                fixed = fix_file(path, check, write=options.fix)
+                fixed = []
+                try:
+                    fixed = fix_file(path, check, write=options.fix)
+                except BrokenPipeError:
+                    raise
+                except OSError as error:
+                    errors.append(f"{path}: not fixed: {error}")
                 if fixed:
                     print(f"{path}: {'fixed' if options.fix else 'can fix'} {len(fixed)} "
                           f"finding{'s' * (len(fixed) > 1)} ({', '.join(fixed)})", file=sys.stderr)
@@ -249,6 +289,8 @@ def main(argv=None):
             for error in errors:
                 print(error, file=sys.stderr)
             status = max(status, 2 if errors else int(bool(diagnostics)))
+    except BrokenPipeError:
+        raise
     except (OSError, ValueError) as error:
         print(error, file=sys.stderr)
         problems.append(str(error))

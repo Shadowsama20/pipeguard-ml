@@ -8,10 +8,14 @@ Scanned code is never executed.
 
 import ast
 from collections import Counter
+import contextlib
 import difflib
 import io
+import os
 import re
+import stat
 import sys
+import tempfile
 import tokenize
 
 from .analyzer import LEGACY_MODULES, parse
@@ -599,7 +603,7 @@ def imported_elsewhere(path):
     else:
         root = path.resolve().parent
     statement = re.compile(
-        rf"^[\s\"]*(?:from\s[^\n]*import\s*\([^)]*|(?:from|import|%run)\s[^\n]*)"
+        rf"^[ \t\"]*(?:from\s[^\n]*import\s*\([^)]*|(?:from|import|%run)\s[^\n]*)"
         rf"(?<!\w){re.escape(path.stem)}(?!\w)",
         re.MULTILINE)
     for other in directory_files(root, None):
@@ -664,6 +668,27 @@ def read(path):
     return text, encoding
 
 
+def replace_file(path, data):
+    """Write a file in one step: after any failure it still has its old content."""
+    path = os.path.realpath(path)  # keep a symbolic link
+    if not os.access(path, os.W_OK):
+        raise PermissionError(f"no permission to write {path}")
+    status = os.stat(path)
+    descriptor, temporary = tempfile.mkstemp(prefix=".pipeguard-", dir=os.path.dirname(path))
+    try:
+        with open(descriptor, "wb") as handle:
+            handle.write(data)
+        if hasattr(os, "chown"):
+            with contextlib.suppress(OSError):
+                os.chown(temporary, status.st_uid, status.st_gid)
+        os.chmod(temporary, stat.S_IMODE(status.st_mode))
+        os.replace(temporary, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(temporary)
+        raise
+
+
 def fix_file(path, scan, *, write):
     """Rewrite a .py file, or print the change as a diff. Returns the fixed codes."""
     if path.suffix != ".py":
@@ -674,7 +699,7 @@ def fix_file(path, scan, *, write):
         return []  # the scan reports unreadable files
     result, fixed = fix_source(path, source, scan)
     if fixed and write:
-        path.write_bytes(result.encode(encoding))
+        replace_file(path, result.encode(encoding))
     elif fixed:
         old, new = (LINE.findall(text) for text in (source, result))
         before, after = (path, path) if path.is_absolute() else (f"a/{path}", f"b/{path}")

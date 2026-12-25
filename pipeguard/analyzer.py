@@ -4,6 +4,7 @@ import ast
 from dataclasses import dataclass, field, replace
 from itertools import count
 import io
+import os
 from pathlib import Path
 import re
 import tokenize
@@ -298,7 +299,7 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
     def __init__(self, index_splits=(), *, project=None, path=None):
         self.project = project or Project(index_splits)
         # Imported modules report findings at their own path; the scanned file uses "".
-        self.path = Path(path).resolve() if path else None
+        self.path = Path(os.path.realpath(path)) if path else None
         self.file = "" if project is None else str(self.path)
         self.cell = 0
         self.index_splits = self.project.index_splits
