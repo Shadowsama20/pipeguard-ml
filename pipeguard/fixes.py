@@ -10,8 +10,11 @@ import ast
 from collections import Counter
 import difflib
 import io
+import os
 import re
+import shutil
 import sys
+import tempfile
 import tokenize
 
 from .analyzer import LEGACY_MODULES, parse
@@ -47,9 +50,31 @@ PURE_NODES = (
 )
 # Calls through which code can reach any variable without naming it.
 DYNAMIC = {"eval", "exec", "globals", "locals", "vars"}
+DYNAMIC_OBJECTS = {"sys.modules", "sys._getframe", "inspect.currentframe", "inspect.stack",
+                   "dill.dump_session", "dill.dump_module"}
+# Containers that a scaler can read but train_test_split cannot index by shuffled rows.
+LAZY_PACKAGES = {"dask", "datasets", "h5py", "netCDF4", "pyspark", "tables", "vaex", "xarray",
+                 "zarr"}
+# A MinMaxScaler fitted on every row keeps all of them in its range. Fitted on the training
+# rows it can put test rows outside, where these fail or return NaN.
+BOUNDED_NAMES = {"AdditiveChi2Sampler", "LatentDirichletAllocation", "MiniBatchNMF", "NMF",
+                 "SkewedChi2Sampler", "boxcox", "non_negative_factorization"}
+BOUNDED_MATH = {"arccos", "arcsin", "arctanh", "acos", "asin", "atanh", "cut", "digitize",
+                "float_power", "log", "log10", "log1p", "log2", "logit", "pow", "power", "sqrt",
+                "xlogy"}
+MATH_PACKAGES = {"jax", "math", "numpy", "pandas", "scipy", "tensorflow", "torch"}
+SCALAR = re.compile(r"mse|error|loss|mean|var|len|shape|size", re.IGNORECASE)
+# Methods and functions that return the same columns whatever the rows hold.
+SAME_COLUMNS = (PURE_METHODS | {"abs", "clip", "replace", "reset_index", "round", "transform"}) - {
+    "count", "describe", "isna", "isnull", "nunique", "sum", "unique", "value_counts"}
+SAME_COLUMNS_NUMPY = {f"numpy.{name}" for name in (
+    "abs", "array", "asarray", "clip", "exp", "log", "log10", "log1p", "log2", "nan_to_num",
+    "ravel", "sqrt")}
+FITS = {"fit", "fit_predict", "fit_resample", "fit_transform", "partial_fit"}
 SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef, ast.GeneratorExp)
 FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 LINE = re.compile(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+")
+BYTES_LINE = re.compile(LINE.pattern.encode())
 
 
 class Refused(Exception):
@@ -100,13 +125,15 @@ class Module:
     """Parsed source with the lookups the rewrites need."""
 
     def __init__(self, source):
+        if re.search(r"\r(?!\n)", source):
+            raise ValueError("ast and tokenize count lines differently around a lone CR")
         self.source = source
         self.tree = parse(source, "<source>")
         self.lines = LINE.findall(source)
         self.starts = [0]
         for line in self.lines:
             self.starts.append(self.starts[-1] + len(line))
-        self.newline = next((line[len(line.rstrip("\r\n")):] for line in self.lines), "") or "\n"
+        self.newline = self.line_ending(1) or "\n"
         self.parents = {child: parent for parent in ast.walk(self.tree)
                         for child in ast.iter_child_nodes(parent)}
         self.comments = {}
@@ -121,11 +148,20 @@ class Module:
                 self.bindings.setdefault(name, []).append(node)
         self.strings = [node.value for node in ast.walk(self.tree)
                         if isinstance(node, ast.Constant) and isinstance(node.value, str)]
-        self.dynamic = "*" in self.bindings or "__all__" in self.reserved or any(
-            isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-            and node.func.id in DYNAMIC for node in ast.walk(self.tree))
+        self.dynamic = bool({"*", "__all__", *DYNAMIC} & self.reserved) or any(
+            isinstance(node, (ast.Name, ast.Attribute))
+            and self.qualified(node) in DYNAMIC_OBJECTS for node in ast.walk(self.tree))
+        packages = {alias.name.split(".")[0] for node in ast.walk(self.tree)
+                    if isinstance(node, ast.Import) for alias in node.names} | {
+                    (node.module or "").split(".")[0] for node in ast.walk(self.tree)
+                    if isinstance(node, ast.ImportFrom) and not node.level}
+        self.lazy = bool(packages & LAZY_PACKAGES)
 
     # Source positions
+
+    def line_ending(self, number):
+        line = self.lines[number - 1] if number <= len(self.lines) else ""
+        return line[len(line.rstrip("\r\n")):]
 
     def offset(self, line, column):
         """Character offset of an AST position, whose columns count UTF-8 bytes."""
@@ -170,9 +206,11 @@ class Module:
         """New lines below a statement, in its indentation and with the file's newline."""
         self.own_lines(statement)
         position = self.starts[statement.end_lineno]
-        text = "".join(self.indent(statement) + line + self.newline for line in lines)
-        if not self.source[:position].endswith(("\r", "\n")):
-            text = self.newline + text[:-len(self.newline)]
+        ending = self.line_ending(statement.end_lineno)
+        newline = ending or self.newline
+        text = "".join(self.indent(statement) + line + newline for line in lines)
+        if not ending:
+            text = newline + text[:-len(newline)]
         return position, position, text
 
     def apply(self, edits):
@@ -282,6 +320,34 @@ class Module:
                 return
         raise Refused
 
+    def same_columns(self, node, part):
+        """True if the columns of a value cannot depend on the rows it is computed from."""
+        for child in ast.walk(node):
+            if isinstance(child, (ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp,
+                                  ast.GeneratorExp, ast.NamedExpr)):
+                return False
+            if isinstance(child, ast.Attribute) and child.attr == "T":
+                return False
+            if isinstance(child, ast.Subscript) and mentions(child.slice, {part}):
+                return False
+            if not isinstance(child, ast.Call):
+                continue
+            options = {kw.arg: kw.value for kw in child.keywords}
+            if self.qualified(child.func) in SAME_COLUMNS_NUMPY:
+                continue
+            if not isinstance(child.func, ast.Attribute) or child.func.attr not in SAME_COLUMNS:
+                return False
+            if child.func.attr == "dropna" and (child.args or not options.keys() <= {
+                    "how", "ignore_index", "inplace", "subset"}):
+                return False
+            if child.func.attr == "drop" and any(
+                    mentions(value, {part}) for value in (*child.args, *options.values())):
+                return False
+            if child.func.attr == "reshape" and child.args and isinstance(
+                    child.args[0], (ast.Constant, ast.Tuple)):
+                return False
+        return True
+
     # Expressions and statements without side effects
 
     def pure(self, node):
@@ -322,6 +388,71 @@ class Module:
         """
         require(isinstance(node, ast.Call) and not node.args)
         require(self.qualified(node.func) in allowed and self.pure(node))
+        if self.qualified(node.func).endswith(".MinMaxScaler"):
+            clip = next((kw.value for kw in node.keywords if kw.arg == "clip"), None)
+            require(isinstance(clip, ast.Constant) and clip.value is True
+                    or not self.needs_range())
+
+    def needs_range(self):
+        """True if code in this file may rely on scaled values staying in a fixed range."""
+        if BOUNDED_NAMES & self.reserved or "box-cox" in self.strings:
+            return True
+        for node in ast.walk(self.tree):
+            operands = []
+            if isinstance(node, ast.Attribute) and node.attr in BOUNDED_NAMES:
+                return True
+            # Bins such as (X * 10).astype(int) become negative or too large, not an error.
+            if (isinstance(node, ast.Attribute) and node.attr == "astype"
+                    and isinstance(node.value, ast.BinOp)
+                    and not isinstance(node.value.op, (ast.BitAnd, ast.BitOr))):
+                return True
+            if isinstance(node, ast.Assert) and any(
+                    isinstance(child, ast.Attribute) and child.attr in {"all", "any", "max", "min"}
+                    for child in ast.walk(node.test)):
+                return True
+            if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Pow):
+                if not (isinstance(node.right, ast.Constant) and isinstance(node.right.value, int)):
+                    operands = [node.left]
+            elif isinstance(node, ast.Call):
+                package, _, name = self.qualified(node.func).rpartition(".")
+                if name in BOUNDED_MATH and package.split(".")[0] in MATH_PACKAGES:
+                    operands = node.args
+            elif (isinstance(node, (ast.Name, ast.Attribute)) and not self.called(node)
+                  and self.qualified(node).rpartition(".")[2] in BOUNDED_MATH
+                  and self.qualified(node).split(".")[0] in MATH_PACKAGES):
+                return True  # passed on, as in X.apply(np.sqrt)
+            # The root of an error or a count does not involve scaled values.
+            if any(not isinstance(operand, ast.Constant)
+                   and not SCALAR.search(ast.get_source_segment(self.source, operand) or "")
+                   for operand in operands):
+                return True
+        return False
+
+    def called(self, node):
+        parent = self.parents.get(node)
+        return isinstance(parent, ast.Call) and parent.func is node
+
+    def sides(self, train, test, scope, scaler):
+        """Refuse a split whose first part is not clearly the part models are fitted on."""
+        require(not (says_test(train) and not says_train(train)))
+        require(not (says_train(test) and not says_test(test)))
+        fitted = {train: False, test: False}
+        related = {train: {train}, test: {test}}
+        for node in ast.walk(scope):
+            if isinstance(node, ast.Assign):
+                stored = {name for target in node.targets for name in loaded(target)}
+                for part, other in ((train, test), (test, train)):
+                    if mentions(node.value, related[part]) and not mentions(
+                            node.value, related[other]):
+                        related[part] |= stored
+        for node in ast.walk(scope):
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and node.func.attr in FITS and not mentions(node.func, {scaler} - {None})):
+                for part in (train, test):
+                    fitted[part] |= any(mentions(child, related[part]) for child in [
+                        *node.args, *(kw.value for kw in node.keywords
+                                      if kw.arg in {None, "X", "y", "x"})])
+        require(fitted[train] or not fitted[test])
 
     def instance(self, owner, before, body, scope, allowed):
         """Refuse a preprocessor not constructed inline or assigned to a name in this block."""
@@ -357,11 +488,26 @@ class Module:
         return call, [target.id for target in targets]
 
 
+def words(name):
+    found = set(re.sub(r"([a-z])([A-Z])", r"\1_\2", name).lower().split("_"))
+    return found | {word[1:] for word in found if word[:1] in {"x", "y"}}  # Xtr, yte
+
+
+def says_train(name):
+    return "train" in name.lower() or bool(words(name) & {"tr", "trn"})
+
+
+def says_test(name):
+    return (any(word in name.lower() for word in ("test", "valid", "holdout", "eval"))
+            or bool(words(name) & {"dev", "te", "ts", "tst", "val"}))
+
+
 class Learned:
     """X_out = preprocessor.fit_transform(X_in), written in one or two statements."""
 
     def __init__(self, module, fit):
         self.module = module
+        require(not module.lazy)
         statement, self.body, self.scope = module.block(fit)
         require(method_call(fit, "fit", "fit_transform"))
         self.source, self.owner = fit.args[0], fit.func.value
@@ -445,6 +591,7 @@ def move_after_split(module, fit):
             and not any(mentions(node, {learned.name}) for node in inputs))
     index = call.args.index(uses[0])
     train, test = targets[2 * index:2 * index + 2]
+    module.sides(train, test, learned.scope, learned.name)
     lines, name = [], learned.name
     if learned.fresh is not None:
         require(not loaded(learned.fresh) & set(targets))
@@ -547,25 +694,34 @@ def transform_test(module, fit):
     test = used.pop()
     require(targets.index(test) % 2 == 1)
     train = targets[targets.index(test) - 1]
+    module.sides(train, test, scope, name)
     require(module.pure(fit.args[0]) and module.pure(fits[0].args[0]))
+    require(module.same_columns(fit.args[0], test))
     require(part(fit.args[0], test) == part(fits[0].args[0], train))
     module.confined({name, train, test}, scope)
     steps = {train: [], test: []}
-    columns = loaded(fit.args[0]) - {test}
+    read = set()  # names that decided the columns so far, and so must not change
     for index in range(start + 1, position):
         item = body[index]
-        if index > body.index(first):
-            require(not any(isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
-                            and node.id in columns for node in ast.walk(item)))
-        if item is first or module.inert(item, {train, test}) and not isinstance(item, ast.Assign):
+        stored = {node.id for node in ast.walk(item) if isinstance(node, ast.Name)
+                  and not isinstance(node.ctx, ast.Load)}
+        require(not (stored | {found for found, node in names(item)
+                               if not isinstance(node, ast.Name)}) & read)
+        if item is first:
+            read |= loaded(fits[0].args[0]) - {train}
+            continue
+        if module.inert(item, {train, test}) and not isinstance(item, ast.Assign):
             continue
         used = {train, test} & loaded(item)
         require(len(used) < 2)
+        require(used or not mentions(item, read))
         for which in used:
             require(isinstance(item, (ast.Assign, ast.Expr)))
             if which == train and index > body.index(first):
                 continue  # the scaler has already seen the training part
+            require(module.same_columns(item.value, which))
             steps[which].append(part(item, which))
+            read |= loaded(item) - {which}
     require(steps[train] == steps[test])
     start = module.end(fit.func) - len("fit_transform")
     require(module.source[start:module.end(fit.func)] == "fit_transform")
@@ -598,14 +754,19 @@ def imported_elsewhere(path):
         root = root.parent
     else:
         root = path.resolve().parent
+    path = path.resolve()
+    # A package is imported by the name of its directory.
+    name = re.escape(path.parent.name if path.stem == "__init__" else path.stem)
     statement = re.compile(
-        rf"^[\s\"]*(?:from\s[^\n]*import\s*\([^)]*|(?:from|import|%run)\s[^\n]*)"
-        rf"(?<!\w){re.escape(path.stem)}(?!\w)",
+        rf"(?:(?:^|[;:,\[]|\\n)[\s\"]*(?:from\s[^\n]*import\s*\([^)]*|(?:from|import|%run)\s[^\n]*)"
+        rf"|(?:__import__|import_module|open|run_module|run_path|spec_from_file_location)"
+        rf"\s*\([^)]*)(?<!\w){name}(?!\w)",
         re.MULTILINE)
     for other in directory_files(root, None):
-        if other.resolve() != path.resolve():
+        if other.resolve() != path:
             try:
-                if statement.search(other.read_text(encoding="utf-8", errors="replace")):
+                text = other.read_text(encoding="utf-8", errors="replace")
+                if statement.search(re.sub(r"\\\n", " ", text)):
                     return True
             except OSError:
                 return True
@@ -655,13 +816,54 @@ def fix_source(path, source, scan):
 
 
 def read(path):
-    """Decoded text that encodes back to the same bytes, and its encoding."""
+    """The bytes of a file, their text and an encoding that turns it into the same bytes."""
     raw = path.read_bytes()
     encoding, _ = tokenize.detect_encoding(io.BytesIO(raw).readline)
     text = raw.decode(encoding)
     if text.encode(encoding) != raw:
         raise ValueError(f"{path}: cannot be rewritten without changing other bytes")
-    return text, encoding
+    return raw, text, encoding
+
+
+def write_atomically(path, old, new):
+    """Replace a file in one step, so an interruption leaves the old or the new version."""
+    path = path.resolve()  # keep a symbolic link and change the file it points to
+    if not os.access(path, os.W_OK):
+        raise PermissionError(f"{path}: not writable")
+    handle, temporary = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(handle, "wb") as stream:
+            stream.write(new)
+            stream.flush()
+            os.fsync(stream.fileno())
+        shutil.copymode(path, temporary)
+        if hasattr(os, "chown"):
+            try:
+                os.chown(temporary, path.stat().st_uid, path.stat().st_gid)
+            except PermissionError:
+                pass  # only a privileged user can keep another owner
+        if path.read_bytes() != old:
+            raise ValueError(f"{path}: changed while it was being fixed; nothing was written")
+        os.replace(temporary, path)
+    except BaseException:
+        os.unlink(temporary)
+        raise
+
+
+def write_diff(path, old, new):
+    """Print a patch in the bytes of the file, whatever the encoding of standard output is."""
+    before, after = (path, path) if path.is_absolute() else (f"a/{path}", f"b/{path}")
+    lines = [line if line.endswith((b"\r", b"\n")) else line + b"\n\\ No newline at end of file\n"
+             for line in difflib.diff_bytes(
+                 difflib.unified_diff, BYTES_LINE.findall(old), BYTES_LINE.findall(new),
+                 os.fsencode(str(before)), os.fsencode(str(after)))]
+    stream = getattr(sys.stdout, "buffer", None)
+    if stream is None:
+        sys.stdout.write(b"".join(lines).decode("utf-8", errors="replace"))
+        return
+    sys.stdout.flush()
+    stream.write(b"".join(lines))
+    stream.flush()
 
 
 def fix_file(path, scan, *, write):
@@ -669,18 +871,12 @@ def fix_file(path, scan, *, write):
     if path.suffix != ".py":
         return []
     try:
-        source, encoding = read(path)
+        raw, source, encoding = read(path)
     except (SyntaxError, ValueError):
         return []  # the scan reports unreadable files
     result, fixed = fix_source(path, source, scan)
-    if fixed and write:
-        path.write_bytes(result.encode(encoding))
-    elif fixed:
-        old, new = (LINE.findall(text) for text in (source, result))
-        before, after = (path, path) if path.is_absolute() else (f"a/{path}", f"b/{path}")
-        for line in difflib.unified_diff(old, new, str(before), str(after)):
-            sys.stdout.write(line if line.endswith(("\r", "\n"))
-                             else f"{line}\n\\ No newline at end of file\n")
+    if fixed:
+        (write_atomically if write else write_diff)(path, raw, result.encode(encoding))
     return fixed
 
 
@@ -723,6 +919,14 @@ def hint(source, finding):
     return advice or GENERIC.get(code, "")
 
 
+# Functions that fit and transform in one call, and the class that can do both separately.
+FUNCTION_CLASSES = {
+    "maxabs_scale": "MaxAbsScaler()", "minmax_scale": "MinMaxScaler()", "normalize": "Normalizer()",
+    "power_transform": "PowerTransformer()", "quantile_transform": "QuantileTransformer()",
+    "robust_scale": "RobustScaler()", "scale": "StandardScaler()",
+}
+
+
 def described(source, nodes):
     """The preprocessor call, its class or function name, its owner and its data as text."""
     calls = [node for node in nodes if isinstance(node, ast.Call)]
@@ -732,7 +936,8 @@ def described(source, nodes):
     if fit is None:
         function = calls[0].func if calls else None
         name = getattr(function, "attr", getattr(function, "id", ""))
-        return name, "", short(source, calls[0].args[0]) if calls and calls[0].args else ""
+        data = short(source, calls[0].args[0]) if calls and calls[0].args else ""
+        return name, FUNCTION_CLASSES.get(name, ""), data
     data = short(source, fit.args[0]) if fit.args else ""
     owner = fit.func.value
     if isinstance(owner, ast.Name):
@@ -748,8 +953,8 @@ def described(source, nodes):
 
 def encoder_hint(name):
     if name == "get_dummies":
-        return ('split first, then use OneHotEncoder(handle_unknown="ignore") fitted on the '
-                "training rows")
+        return ('split first, then use OneHotEncoder(handle_unknown="ignore") on the categorical '
+                "columns, fitted on the training rows")
     if name in {"LabelEncoder", "OrdinalEncoder"}:
         return ('split first, then use OrdinalEncoder(handle_unknown="use_encoded_value", '
                 "unknown_value=-1) fitted on the training rows")
@@ -760,6 +965,9 @@ def before_split_hint(source, _, nodes):
     name, owner, data = described(source, nodes)
     if encoder_hint(name):
         return encoder_hint(name)
+    if "[" in data:
+        return (f"split first, then call fit_transform of one {owner or name} on the training rows "
+                f"of {data} and transform on the test rows")
     if not owner.isidentifier():
         return (f"split {data or 'the data'} first, then keep one fitted {owner or name}: "
                 "fit_transform on the training part, transform on the test part")
@@ -779,7 +987,8 @@ def held_out_hint(source, finding, nodes):
 
 
 def statistic_hint(source, _, nodes):
-    node = nodes[0]
+    # In X.mode()[0] the statistic is the call, not the subscript around it.
+    node = next((node for node in nodes if isinstance(node, ast.Call)), nodes[0])
     text = short(source, node)
     if not isinstance(node, ast.Call) or not text:
         return ""
@@ -787,10 +996,17 @@ def statistic_hint(source, _, nodes):
     if method in {"qcut", "cut"}:
         return "split first, then use KBinsDiscretizer fitted on the training rows"
     advice = f"split first and compute {text} on the training rows only"
-    if method in IMPUTER_STRATEGIES:
+    position = (node.lineno, node.col_offset, node.end_col_offset)
+    fills = any(
+        isinstance(call, ast.Call) and getattr(call.func, "attr", "") == "fillna"
+        and position in {(child.lineno, child.col_offset, child.end_col_offset)
+                         for value in (*call.args, *(kw.value for kw in call.keywords))
+                         for child in ast.walk(value) if isinstance(child, ast.Call)}
+        for call in ast.walk(parse(source, "<source>")))
+    if fills and method in IMPUTER_STRATEGIES:
         advice += (f'; to fill missing values, SimpleImputer(strategy="{IMPUTER_STRATEGIES[method]}") '
                    "in a Pipeline does this")
-    elif method in {"min", "max", "std"}:
+    elif method in {"min", "max", "mean", "std"}:
         advice += "; to rescale, a scaler in a Pipeline does this"
     elif method in {"transform", "agg", "aggregate"}:
         advice += ", then map the group values onto both parts"
@@ -806,8 +1022,17 @@ def cross_validation_hint(source, _, nodes):
         owner = 'OrdinalEncoder(handle_unknown="use_encoded_value", unknown_value=-1)'
     if not owner:
         return ""
-    return (f"cross-validate make_pipeline({owner}, model) and pass it "
-            f"{data or 'the features'} without this step")
+    if "[" in data or name == "get_dummies":
+        columns = "categorical columns" if name == "get_dummies" else "columns"
+        step, data = f"make_column_transformer(({owner}, {columns}), remainder=\"passthrough\")", ""
+    else:
+        step = owner
+    advice = (f"cross-validate make_pipeline({step}, model) and pass it "
+              f"{data or 'the features'} without this step")
+    if re.search(r"SearchCV\s*\(", source):
+        advice += ('; a parameter search then needs the step name in its keys, as in '
+                   '"logisticregression__C"')
+    return advice
 
 
 def overlap_hint(source, finding, nodes):

@@ -1,11 +1,15 @@
 import contextlib
 import io
+import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
+from unittest import mock
 
 from pipeguard.cli import main, scan
-from pipeguard.fixes import fix_source
+from pipeguard.fixes import fix_source, write_atomically
 
 
 HEADER = """\
@@ -280,6 +284,190 @@ class CommandTests(FixCase):
         self.assertEqual(self.path.read_bytes(), source)
 
 
+class ReviewRegressionTests(FixCase):
+    """Rewrites that ran, or were reported as fixed, but broke the script."""
+
+    SCALE = "Xs = StandardScaler().fit_transform(X)\n"
+    RANGE = ("from sklearn.preprocessing import MinMaxScaler\nimport numpy as np\n"
+             "Xs = MinMaxScaler().fit_transform(X)\n")
+    PARTS = "X_train, X_test = train_test_split(Xs)\n"
+
+    def test_first_part_is_not_the_training_part(self):
+        for body in (
+            self.SCALE + "X_test, X_train = train_test_split(Xs, test_size=0.8)\n",
+            self.SCALE + "X_train, y_train, X_test, y_test = train_test_split(Xs, y)\n",
+            self.SCALE + "a, b, c, d = train_test_split(Xs, y)\nLogisticRegression().fit(b, d)\n",
+            self.SCALE + "Xte, Xtr = train_test_split(Xs, test_size=0.8)\n",
+            "X_te, X_tr = train_test_split(X, test_size=0.8)\nsc = StandardScaler()\n"
+            "X_te = sc.fit_transform(X_te)\nX_tr = sc.fit_transform(X_tr)\n",
+        ):
+            with self.subTest(body):
+                self.refuses(body)
+
+    def test_test_rows_outside_the_range_of_a_min_max_scaler(self):
+        for name, body in {
+            "NMF": "from sklearn.decomposition import NMF\n" + self.RANGE + self.PARTS
+                   + "NMF(2).fit(X_train).transform(X_test)\n",
+            "square root": self.RANGE + self.PARTS + "b = np.sqrt(X_test)\n",
+            "power": self.RANGE + self.PARTS + "b = X_test ** 0.5\n",
+            "function passed on": self.RANGE + self.PARTS + "b = pd.DataFrame(X_test).apply(np.log)\n",
+            "bins": self.RANGE + self.PARTS + "b = (X_test * 10).astype(int)\n",
+            "assertion": self.RANGE + self.PARTS + "assert X_test.min() >= 0\n",
+            "box-cox": "from sklearn.preprocessing import PowerTransformer\n" + self.RANGE
+                       + self.PARTS + "PowerTransformer(method='box-cox').fit(X_train)\n",
+        }.items():
+            with self.subTest(name):
+                self.refuses(body)
+
+    def test_min_max_scaler_is_still_fixed_when_nothing_needs_its_range(self):
+        for body in (
+            self.RANGE + self.PARTS + "rmse = np.sqrt(mean_squared_error(a, b))\nz = X_test ** 2\n",
+            "from sklearn.decomposition import NMF\n"
+            + self.RANGE.replace("MinMaxScaler()", "MinMaxScaler(clip=True)") + self.PARTS,
+        ):
+            with self.subTest(body):
+                self.assertEqual(self.fix(body)[1], ["PG001"])
+
+    def test_second_fit_saw_other_columns(self):
+        start = "X_train, X_test = train_test_split(X)\nsc = StandardScaler()\n"
+        both = "X_train = sc.fit_transform(X_train)\nX_test = sc.fit_transform(X_test)\n"
+        step = "X_train = {0}(X_train{1})\nX_test = {0}(X_test{1})\n"
+        for name, body in {
+            "columns rebound": start + "c = ['a']\nX_train = X_train[c]\n"
+                "X_train = sc.fit_transform(X_train)\nc = ['b']\nX_test = X_test[c]\n"
+                "X_test = sc.fit_transform(X_test)\n",
+            "columns changed in place": start + "c = ['a']\nX_train = sc.fit_transform(X_train[c])\n"
+                "c.append('b')\nX_test = sc.fit_transform(X_test[c])\n",
+            "dummies": start + step.format("pd.get_dummies", "") + both,
+            "own helper": "def clean(d):\n    return d\n" + start + step.format("clean", "") + both,
+            "encoder fitted twice": start + "e = OneHotEncoder()\n"
+                + step.format("e.fit_transform", "") + both,
+            "empty columns dropped": start + "X_train = X_train.dropna(axis=1)\n"
+                "X_test = X_test.dropna(axis=1)\n" + both,
+            "empty columns dropped in the call": start + both.replace(
+                "(X_train)", "(X_train.dropna(axis=1))").replace("(X_test)", "(X_test.dropna(axis=1))"),
+            "columns chosen from the rows": start + both.replace(
+                "(X_train)", "(X_train.loc[:, X_train.nunique() > 1])").replace(
+                "(X_test)", "(X_test.loc[:, X_test.nunique() > 1])"),
+        }.items():
+            with self.subTest(name):
+                self.refuses(body)
+
+    def test_same_columns_on_both_sides_are_still_fixed(self):
+        body = ("import numpy as np\nX_train, X_test = train_test_split(X)\nsc = StandardScaler()\n"
+                "X_train = np.log1p(X_train.drop(columns=['a']).dropna())\n"
+                "X_test = np.log1p(X_test.drop(columns=['a']).dropna())\n"
+                "X_train = sc.fit_transform(X_train)\nLogisticRegression().fit(X_train, y)\n"
+                "X_test = sc.fit_transform(X_test)\n")
+        self.fixes(body, body.replace("sc.fit_transform(X_test)", "sc.transform(X_test)"), "PG002")
+
+    def test_variable_reached_without_its_name(self):
+        for tail in ("g = globals\nprint(g()['Xs'])\n",
+                     "import sys\nprint(sys.modules['__main__'].Xs)\n",
+                     "import dill\ndill.dump_session('s.pkl')\n"):
+            with self.subTest(tail):
+                self.refuses(self.SCALE + self.PARTS + tail)
+
+    def test_container_that_cannot_be_split(self):
+        # h5py datasets raise TypeError for the shuffled rows of train_test_split.
+        self.refuses("import h5py\nX = h5py.File('x.h5')['X']\n" + self.SCALE + self.PARTS)
+
+    def test_other_ways_to_import_the_module(self):
+        for text in ("try: from train import Xs\nexcept ImportError: pass\n",
+                     "from \\\n    train import Xs\n",
+                     "import importlib\nm = importlib.import_module('train')\n",
+                     "import runpy\nv = runpy.run_path('train.py')['Xs']\n"):
+            with self.subTest(text):
+                (self.root / "app.py").write_text(text)
+                self.refuses(self.SCALE + self.PARTS)
+        (self.root / "app.py").unlink()
+        for source in ('["%run ./train.py\\n", "Xs"]', '"import os\\nfrom train import Xs"'):
+            with self.subTest(source):  # notebooks on one line, as some tools write them
+                (self.root / "a.ipynb").write_text(
+                    '{"cells":[{"cell_type":"code","source":' + source + "}]}")
+                self.refuses(self.SCALE + self.PARTS)
+        (self.root / "app.py").write_text("from pkg import Xs\n")
+        (self.root / "pkg").mkdir()
+        self.path = self.root / "pkg" / "__init__.py"
+        self.refuses(self.SCALE + self.PARTS)
+
+
+class FileTests(FixCase):
+    BODY = "X = StandardScaler().fit_transform(X)  # scale\n# note\na, b = train_test_split(X)\n"
+
+    def fixed_bytes(self, raw, *arguments):
+        self.path.write_bytes(raw)
+        self.run_cli("--fix", *arguments)
+        return self.path.read_bytes()
+
+    def test_lone_carriage_return_is_refused(self):
+        # It shifts the comment lines: "# note" replaced "# scale".
+        for raw in ((HEADER + "s = '''a\rb'''\n" + self.BODY).encode(),
+                    (HEADER + self.BODY).replace("\n", "\r").encode()):
+            self.assertEqual(self.fixed_bytes(raw), raw)
+
+    def test_new_lines_end_like_the_line_above(self):
+        body = self.BODY.replace("\n", "\r\n").encode()
+        self.assertTrue(self.fixed_bytes(HEADER.encode() + body).endswith(
+            b"scaler = StandardScaler()\r\na = scaler.fit_transform(a)  # scale\r\n"
+            b"b = scaler.transform(b)\r\n"))
+
+    def test_diff_has_the_bytes_of_the_file(self):
+        raw = ("# coding: latin-1\n" + HEADER + self.BODY + "s = '\xe9'\n").encode("latin-1")
+        self.path.write_bytes(raw)
+        run = subprocess.run([sys.executable, "-m", "pipeguard", "--diff", str(self.path)],
+                             capture_output=True, cwd=Path(__file__).parent.parent)
+        self.assertIn(b" s = '\xe9'\n", run.stdout)
+        # Applying the patch by hand gives what --fix writes.
+        result, old = [], raw.splitlines(keepends=True)
+        position = 0
+        for line in run.stdout.splitlines(keepends=True)[2:]:
+            if line.startswith(b"@@"):
+                start = int(line.split()[1][1:].split(b",")[0]) - 1
+                result += old[position:start]
+                position = start
+            elif line[:1] == b"+":
+                result.append(line[1:])
+            else:
+                self.assertEqual(old[position], line[1:])
+                position += 1
+                result += [line[1:]] * (line[:1] == b" ")
+        self.assertEqual(b"".join(result + old[position:]), self.fixed_bytes(raw))
+
+    def test_write_is_atomic(self):
+        raw = (HEADER + self.BODY).encode()
+        self.path.write_bytes(raw)
+        self.path.chmod(0o750)
+        with mock.patch("pipeguard.fixes.os.replace", side_effect=OSError("disk full")):
+            status, _, err = self.run_cli("--fix")
+        self.assertEqual((status, self.path.read_bytes()), (2, raw))
+        self.assertIn("disk full", err)
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["pyproject.toml", "train.py"])
+        self.run_cli("--fix")
+        self.assertNotEqual(self.path.read_bytes(), raw)
+        if os.name == "posix":
+            self.assertEqual(self.path.stat().st_mode & 0o777, 0o750)
+
+    @unittest.skipIf(os.name == "nt", "symbolic links need a privilege on Windows")
+    def test_symbolic_link_is_kept(self):
+        real = self.root / "real.py"
+        real.write_text(HEADER + self.BODY)
+        self.path.symlink_to(real)
+        self.run_cli("--fix")
+        self.assertTrue(self.path.is_symlink())
+        self.assertIn("scaler.transform(b)", real.read_text())
+
+    def test_file_changed_during_the_fix_is_not_overwritten(self):
+        self.path.write_text("edited")
+        with self.assertRaises(ValueError):
+            write_atomically(self.path, b"original", b"fixed")
+        self.assertEqual(self.path.read_text(), "edited")
+
+    def test_second_run_changes_nothing(self):
+        once = self.fixed_bytes((HEADER + self.BODY).encode())
+        self.assertEqual(self.fixed_bytes(once), once)
+
+
 class HintTests(FixCase):
     def hints(self, body, header=HEADER):
         self.path.write_text(header + body, encoding="utf-8")
@@ -303,6 +491,29 @@ class HintTests(FixCase):
                 (hint,) = self.hints(body)
                 for word in words:
                     self.assertIn(word, hint)
+
+    def test_hints_that_would_have_misled(self):
+        for body, words, absent in (
+            # scale is a function: it cannot be fitted once and applied twice.
+            ("from sklearn.preprocessing import scale\nX = scale(X)\n" + SPLIT,
+             "one fitted StandardScaler()", "fitted scale"),
+            # The other columns must stay in the features.
+            ("X['a'] = StandardScaler().fit_transform(X[['a']])\ncross_val_score(m, X, y)\n",
+             "make_column_transformer((StandardScaler(), columns)", "pass it X[['a']]"),
+            ("X = pd.get_dummies(X)\ncross_val_score(m, X, y)\n",
+             "categorical columns)", "make_pipeline(OneHotEncoder"),
+            ("from sklearn.model_selection import GridSearchCV\nXs = StandardScaler().fit_transform(X)\n"
+             "GridSearchCV(LogisticRegression(), {'C': [1, 2]}).fit(Xs, y)\n",
+             "logisticregression__C", None),
+            ("X = X - X.mean()\n" + SPLIT, "a scaler in a Pipeline", "Imputer"),
+            ("X['a'] = X['a'].fillna(X['a'].mode()[0])\n" + SPLIT,
+             'strategy="most_frequent"', "scaler"),
+        ):
+            with self.subTest(body):
+                (hint,) = self.hints(body)
+                self.assertIn(words, hint)
+                if absent:
+                    self.assertNotIn(absent, hint)
 
     def test_every_rule_has_a_hint(self):
         from pipeguard.analyzer import Diagnostic
