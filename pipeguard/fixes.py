@@ -10,6 +10,7 @@ import ast
 from collections import Counter
 import contextlib
 import difflib
+import functools
 import io
 import os
 from pathlib import Path
@@ -731,6 +732,23 @@ GENERIC = {
 IMPUTER_STRATEGIES = {"mean": "mean", "median": "median", "mode": "most_frequent"}
 
 
+@functools.lru_cache(maxsize=1)
+def outline(source):
+    """Calls and subscripts by position, and the first call assigned to each name.
+
+    Kept between calls because the findings of a file are explained one after another.
+    """
+    positions, assigned = {}, {}
+    for node in ast.walk(parse(source, "<source>")):
+        if isinstance(node, (ast.Call, ast.Subscript)):
+            positions.setdefault((node.lineno, node.col_offset + 1), []).append(node)
+        elif isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    assigned.setdefault(target.id, node.value)
+    return positions, assigned
+
+
 def short(source, node):
     text = " ".join((ast.get_source_segment(source, node) or "").split())
     return text if 0 < len(text) <= 60 else ""
@@ -740,9 +758,7 @@ def hint(source, finding):
     """Specific advice for one finding, or "" for an unknown rule."""
     code = finding.code
     try:
-        tree = parse(source, "<source>")
-        nodes = [node for node in ast.walk(tree) if isinstance(node, (ast.Call, ast.Subscript))
-                 and (node.lineno, node.col_offset + 1) == (finding.line, finding.column)]
+        nodes = outline(source)[0].get((finding.line, finding.column))
         advice = SPECIFIC[code](source, finding, nodes) if code in SPECIFIC and nodes else ""
     except (SyntaxError, ValueError, RecursionError):
         advice = ""
@@ -762,12 +778,9 @@ def described(source, nodes):
     data = short(source, fit.args[0]) if fit.args else ""
     owner = fit.func.value
     if isinstance(owner, ast.Name):
-        for node in ast.walk(parse(source, "<source>")):
-            if (isinstance(node, ast.Assign) and isinstance(node.value, ast.Call)
-                    and any(isinstance(t, ast.Name) and t.id == owner.id for t in node.targets)):
-                function = node.value.func
-                return getattr(function, "attr", getattr(function, "id", "")), owner.id, data
-        return "", owner.id, data
+        created = outline(source)[1].get(owner.id)
+        function = created.func if created is not None else None
+        return getattr(function, "attr", getattr(function, "id", "")), owner.id, data
     function = owner.func if isinstance(owner, ast.Call) else None
     return getattr(function, "attr", getattr(function, "id", "")), short(source, owner), data
 

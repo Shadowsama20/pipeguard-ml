@@ -21,6 +21,8 @@ SUFFIXES = {".py", ".ipynb"}
 SKIP_DIRECTORIES = {"__pycache__", "build", "dist", "node_modules", "venv"}
 PYTHON_CELL_MAGICS = {"capture", "debug", "prun", "time", "timeit"}
 LINE_MAGIC = re.compile(r"^( *)(?:%[^%]|!|\?)")
+# files = !ls and rows = %sql ... assign a value that only IPython knows.
+ASSIGNED_MAGIC = re.compile(r"^( *\w+(?: *, *\w+)* *= *)[%!]")
 
 
 def python_notebook(notebook):
@@ -76,9 +78,9 @@ def sources(path):
             break
         continued = False
         for index, line in enumerate(lines):
-            match = None if continued else LINE_MAGIC.match(line)
+            match = None if continued else LINE_MAGIC.match(line) or ASSIGNED_MAGIC.match(line)
             if match:
-                lines[index] = f"{match[1]}pass\n"
+                lines[index] = f"{match[1]}{'object()' if '=' in match[1] else 'pass'}\n"
             elif continued:
                 lines[index] = "\n"
             # A backslash carries !pip install over to the next line.

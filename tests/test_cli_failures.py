@@ -100,8 +100,9 @@ class FailureTests(unittest.TestCase):
         self.assertIn("b.py:4:5: PG001", output)
         self.assertEqual(len(errors.splitlines()), 1, errors)
 
-    def test_shell_command_continued_on_the_next_line(self):
-        cells = ["!pip install pandas \\\n    scikit-learn \\\n    numpy\nx = 1\n", LEAK]
+    def test_shell_commands_in_a_notebook(self):
+        cells = ["!pip install pandas \\\n    scikit-learn \\\n    numpy\nx = 1\n", LEAK,
+                 "files = !ls *.csv\nif files:\n    a, b = %sql SELECT 'x' \\\n  FROM t\n"]
         self.write("a.ipynb", json.dumps({"cells": [
             {"cell_type": "code", "source": source} for source in cells]}))
         status, output, errors = self.run_main(self.root)

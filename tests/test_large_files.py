@@ -11,6 +11,7 @@ from unittest import mock
 
 from pipeguard import analyzer
 from pipeguard.cli import scan
+from pipeguard.fixes import hint
 from pipeguard.temporal import WILDCARD, covers
 
 
@@ -89,6 +90,16 @@ class TimeTests(unittest.TestCase):
     def test_splits_of_splits(self):
         self.check(lines("X, b{i} = train_test_split(X)\n"
                          "m{i}.fit(X, y)\nm{i}.score(b{i}, z)\n", 500), 0)
+
+    def test_hints_for_many_findings(self):
+        source = lines("def f{i}(X, y):\n    X = StandardScaler().fit_transform(X)\n"
+                       "    return train_test_split(X, y)\n", 500)
+        source = "from sklearn.preprocessing import StandardScaler\n" + source
+        found, _ = scan(Path("example.py"), source=source)
+        start = time.perf_counter()
+        self.assertEqual(len({hint(source, finding) for finding in found}), 1)
+        self.assertLess(time.perf_counter() - start, 5)
+        self.assertEqual(len(found), 500)
 
     def test_column_names_with_unknown_parts(self):
         name = "{{a}}_{{b}}_{{c}}_{{d}}_{{e}}_{{f}}"
