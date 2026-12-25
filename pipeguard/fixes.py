@@ -758,7 +758,7 @@ def imported_elsewhere(path):
     # A package is imported by the name of its directory.
     name = re.escape(path.parent.name if path.stem == "__init__" else path.stem)
     statement = re.compile(
-        rf"(?:(?:^|[;:])[\s\"]*(?:from\s[^\n]*import\s*\([^)]*|(?:from|import|%run)\s[^\n]*)"
+        rf"(?:(?:^|[;:,\[]|\\n)[\s\"]*(?:from\s[^\n]*import\s*\([^)]*|(?:from|import|%run)\s[^\n]*)"
         rf"|(?:__import__|import_module|open|run_module|run_path|spec_from_file_location)"
         rf"\s*\([^)]*)(?<!\w){name}(?!\w)",
         re.MULTILINE)

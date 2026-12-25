@@ -380,6 +380,12 @@ class ReviewRegressionTests(FixCase):
             with self.subTest(text):
                 (self.root / "app.py").write_text(text)
                 self.refuses(self.SCALE + self.PARTS)
+        (self.root / "app.py").unlink()
+        for source in ('["%run ./train.py\\n", "Xs"]', '"import os\\nfrom train import Xs"'):
+            with self.subTest(source):  # notebooks on one line, as some tools write them
+                (self.root / "a.ipynb").write_text(
+                    '{"cells":[{"cell_type":"code","source":' + source + "}]}")
+                self.refuses(self.SCALE + self.PARTS)
         (self.root / "app.py").write_text("from pkg import Xs\n")
         (self.root / "pkg").mkdir()
         self.path = self.root / "pkg" / "__init__.py"
