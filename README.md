@@ -1,6 +1,6 @@
 # pipeguard-ml
 
-Pipeguard is a zero-runtime-dependency AST linter for data leakage in machine learning code. It covers the three leakage types described by Yang et al. (ASE 2022), preprocessing, overlap and multi-test leakage, and also models scored on their own training rows, time-series leakage and group leakage. It knows scikit-learn and pandas best, and follows parts of XGBoost, LightGBM, Keras, PyTorch and Polars. It scans Python scripts and Jupyter notebooks without importing their dependencies or executing their code. On notebooks labelled by other researchers it found 79% of preprocessing leaks, and 15% of its reports were false alarms; see [Accuracy on labelled notebooks](#accuracy-on-labelled-notebooks).
+Pipeguard is a zero-runtime-dependency AST linter for data leakage in machine learning code. It covers the three leakage types described by Yang et al. (ASE 2022), preprocessing, overlap and multi-test leakage, and also models scored on their own training rows, time-series leakage and group leakage. It knows scikit-learn and pandas best, and follows parts of XGBoost, LightGBM, Keras, PyTorch and Polars. It scans Python scripts and Jupyter notebooks without importing their dependencies or executing their code. On held-out notebooks labelled by other researchers it found 84% of preprocessing leaks, and 20% of its reports were false alarms; see [Accuracy on labelled notebooks](#accuracy-on-labelled-notebooks).
 
 ## Install and run
 
@@ -243,15 +243,25 @@ Methods of classes in the file or project are followed too. In `t = Trainer(df);
 
 ## Accuracy on labelled notebooks
 
-Pipeguard was evaluated on 614 public notebooks that Draoui et al. (Information and Software Technology, 2026) labelled for their own detector, LeakCheck. Each notebook has one hand-labelled train and test model pair. The protocol was [committed](https://github.com/Shadowsama20/pipeguard-ml/blob/main/benchmarks/external/PROTOCOL.md) before Pipeguard was first run on the data. Results for preprocessing leakage, on the 158 scored pairs of the authors' held-out test split:
+Pipeguard was evaluated on 614 public notebooks that Draoui et al. (Information and Software Technology, 2026) labelled for their own detector, LeakCheck. Each notebook has one hand-labelled train and test model pair. The protocols for [0.1](https://github.com/Shadowsama20/pipeguard-ml/blob/main/benchmarks/external/PROTOCOL.md) and [0.2](https://github.com/Shadowsama20/pipeguard-ml/blob/main/benchmarks/external/PROTOCOL_0.2.md) were committed before the work they measure. These are the 158 scored pairs of the authors' held-out test split; each finished version was scored on them once:
 
-| Version | Precision | Recall | F1 |
-| --- | ---: | ---: | ---: |
-| Pipeguard before tuning on this data (`e6055a0`) | 0.83 | 0.59 | 0.69 |
-| Pipeguard after tuning on the other 441 pairs | 0.85 | 0.79 | 0.82 |
-| LeakCheck, as reported by its authors' replication package | 0.87 | 0.96 | 0.92 |
+| Leakage | Version | Precision | Recall | F1 |
+| --- | --- | ---: | ---: | ---: |
+| Preprocessing (PG001 to PG004) | 0.1 (`d440bb3`) | 0.85 | 0.79 | 0.81 |
+| | 0.2 (`fdc47ac`) | 0.80 | 0.84 | 0.82 |
+| | LeakCheck | 0.87 | 0.96 | 0.92 |
+| Overlap (PG005, PG007) | 0.1 (`d440bb3`) | 0.60 | 0.21 | 0.32 |
+| | 0.2 (`fdc47ac`) | 0.60 | 0.32 | 0.42 |
+| | LeakCheck | 0.96 | 0.93 | 0.95 |
 
-LeakCheck is the stronger detector on these labels, mainly in recall. Its numbers are the predictions shipped in the replication package; it was not rerun here. Pipeguard needs no dependencies and scans a notebook in about 5 ms. Overlap leakage was not improved: most overlap labels in this dataset are a model scored on its own training rows, which Pipeguard does not check. The [full results](https://github.com/Shadowsama20/pipeguard-ml/blob/main/benchmarks/external/README.md) cover confidence intervals, all splits, the errors that remain, and how to reproduce them.
+What this means:
+
+- **0.2 is not measurably more accurate than 0.1 here.** It finds a few more leaks and gives a few more false alarms; the differences are within noise. What 0.2 adds is mostly coverage that these labels do not measure: cross-validation, time series, groups, other frameworks.
+- **LeakCheck is the stronger detector on these labels**, clearly so for overlap. Its numbers are the predictions shipped in its replication package; it was not rerun here. Pipeguard needs no dependencies and scans a notebook in about 13 ms.
+- **New findings are usually true, but not always important.** Two independent raters read 66 of the findings that 0.2 adds on the development notebooks. They called 70% correct, 28% debatable (true but harmless or deliberate, such as one-hot encoding a fixed set of categories before the split) and 1 of the 66 wrong.
+- **PG006 is right about reuse, less often about harm.** Where it fired, the test set was scored several times in 39 of 40 sampled notebooks, but the scores visibly informed a choice in only 21 of 40.
+
+The raters in the last two points are language models, not people. The [full results](https://github.com/Shadowsama20/pipeguard-ml/blob/main/benchmarks/external/README.md) have confidence intervals, the published labels, the errors that remain, and how to reproduce everything.
 
 ## Reproducible benchmark
 

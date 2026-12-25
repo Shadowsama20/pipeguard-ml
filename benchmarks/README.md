@@ -344,3 +344,47 @@ alarm in a new place, and it is not fixed.
 
 As with v1 and v2, the same person wrote the corpus, the mutations and the code.
 Recall on real code that nobody seeded was not measured.
+
+# Benchmark v4: features added in 0.2
+
+v1 to v3 stay frozen and exact. v4 covers PG007 to PG009, statistics before
+cross-validation, splits written by hand, classes, and other frameworks.
+
+## Protocol
+
+- Corpus: `cases_v4.json`, SHA-256
+  `f0670db3aa718bdc25845f334ab68b2340d02ef19fa85bf0ea4b937b62fa9053`, recorded in
+  [PROTOCOL_0.2.md](external/PROTOCOL_0.2.md) before any 0.2 code was merged.
+- 90 cases (45 positive, 45 clean) with 57 expected findings.
+- Unlike v1 to v3, the author of the cases and the authors of the code are different
+  language-model agents, and the latter did not see the cases. Both worked from the same
+  written rule specification. So v4 measures whether the specification was implemented,
+  not accuracy on real code. The [external evaluation](external/README.md#version-02) does
+  that, and its result is much less flattering.
+
+## Results
+
+| Measure | `d440bb3` (0.1) | `240262a`, first run | After the fix |
+| --- | ---: | ---: | ---: |
+| Correct findings | 5 | 56 | 57 |
+| Unexpected findings | 1 | 0 | 0 |
+| Missed findings | 52 | 1 | 0 |
+| Exact cases | 46/90 | 89/90 | 90/90 |
+
+The first run missed `a07_numpy_standardise_random_search`: `np.mean` and `np.std` over all
+rows before `RandomizedSearchCV` (PG004). Numpy statistics were then added. No expected
+result was changed. v4 is now a regression gate in CI, so it can no longer serve as a
+blind test.
+
+## Reviews after the first run
+
+Three reviewers attacked the merged code; every fix has a regression test.
+
+- **False alarms.** They read 79 of the 101 findings that 0.2 added on public notebooks and
+  installed packages: 53 correct, 21 debatable, 5 wrong. Nearly all were in scikit-learn's own
+  tests. Of the wrong ones, one was fixed; four remain, where a statistic builds only the
+  target or a row index. PG008 and PG009 never fired there.
+- **`--fix`.** In the first batch of 127 test scripts, 19 of 75 rewrites broke the script or
+  changed its meaning. After the repairs, none of 192 scripts broke, and 100 were refused.
+- **Crashes and speed.** Generated programs exposed one crash and several slow searches. The
+  final code ran 11,998 generated programs without a crash.
