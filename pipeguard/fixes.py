@@ -749,8 +749,17 @@ def outline(source):
     return positions, assigned
 
 
+@functools.lru_cache(maxsize=1)
+def encoded_lines(source):
+    return [line.encode("utf-8") for line in LINE.findall(source)]
+
+
 def short(source, node):
-    text = " ".join((ast.get_source_segment(source, node) or "").split())
+    # Like ast.get_source_segment, which splits the whole source for each node.
+    parts = encoded_lines(source)[node.lineno - 1:node.end_lineno]
+    parts[-1] = parts[-1][:node.end_col_offset]
+    parts[0] = parts[0][node.col_offset:]
+    text = " ".join(b"".join(parts).decode("utf-8").split())
     return text if 0 < len(text) <= 60 else ""
 
 
