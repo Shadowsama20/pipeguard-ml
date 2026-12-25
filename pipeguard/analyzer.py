@@ -56,6 +56,8 @@ NUMPY_STATISTICS = {
 }
 # Methods that call a function on a frame, its columns or its groups.
 FRAME_CALLBACKS = {"apply", "transform", "agg", "aggregate"}
+# Iterating over these yields columns or groups of rows, not single rows.
+MANY_ROWS = {"groupby", "items", "iteritems", "transpose", "values"}
 CV_FUNCTIONS = {"cross_val_score", "cross_validate", "cross_val_predict"}
 CV_SEARCHES = {"sklearn.model_selection.GridSearchCV", "sklearn.model_selection.RandomizedSearchCV",
                CALIBRATION}
@@ -147,6 +149,9 @@ class Group:
     origin: object = None
     # Held-out rows carved from training data: repeated use there is model selection.
     validation: bool = False
+    # Loops around the split that give it other data or another seed each time.
+    loop_depth: int = 0
+    loops: tuple = ()
 
     @property
     def swapped(self):
@@ -177,6 +182,22 @@ def parse(source, filename):
         warnings.simplefilter("ignore", SyntaxWarning)
         warnings.simplefilter("ignore", DeprecationWarning)
         return ast.parse(source, filename=filename)
+
+
+def within_rows(axis):
+    """True if a literal axis reduces each row alone: 1, "columns", -1 or (1, 2) for images."""
+    if isinstance(axis, (ast.Tuple, ast.List)):
+        # (-2, -1) are the sides of an image; -2 alone is usually the rows of a table.
+        parts = [part.operand if negative(part) else part for part in axis.elts]
+        return bool(parts) and all(map(within_rows, parts))
+    if negative(axis):
+        return isinstance(axis.operand, ast.Constant) and axis.operand.value == 1
+    return isinstance(axis, ast.Constant) and (
+        axis.value == "columns" or type(axis.value) is int and axis.value > 0)
+
+
+def negative(node):
+    return isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub)
 
 
 @dataclass
@@ -321,6 +342,11 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
         self.held_out: dict[int, int] = {}
         self.parameters: frozenset[int] = frozenset()
         self.loop_depth = 0
+        # Loop variables standing for one record, such as one image, of the data built.
+        self.elements: frozenset[int] = frozenset()
+        self.loop_variables: frozenset[int] = frozenset()
+        self.row_numbers: set[int] = set()  # i in "for i in range(len(X))"
+        self.frame_lists: set[ast.AST] = set()
         self.next_key = self.project.keys
         self.module_bindings = self.bindings
         self.module_statement = None
@@ -518,7 +544,7 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
         self.expression(node)
 
     def visit_For(self, node):
-        depth = self.loop_depth
+        depth, elements, variables = self.loop_depth, self.elements, self.loop_variables
         self.loop_depth += 1
         self.enter_loop(node)
         try:
@@ -529,10 +555,14 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
                 self.scores.iterate(node.target, node.iter)
             if self.bind_folds(node):
                 self.loop_depth = depth
+            elif not isinstance(node, ast.While):
+                self.elements |= self.loop_elements([node])
+                self.loop_variables |= {self.name(name.id).key for name in ast.walk(node.target)
+                                        if isinstance(name, ast.Name)}
             self.visit_block(node.body)
             self.visit_block(node.orelse)
         finally:
-            self.loop_depth = depth
+            self.loop_depth, self.elements, self.loop_variables = depth, elements, variables
             self.leave_loop()
             if self.frames:
                 self.frames[-1].terminated = False  # the loop may not run
@@ -799,6 +829,10 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
             return self.scores.observe(node, self.temporal_attribute(node, result))
         if isinstance(node, ast.Call):
             result = self.call(node)
+            owner = self.call_details.get(node, (None,))[0]
+            if owner is not None and not owner.qualified and owner.key in (
+                    self.project.flow.parents.get(result.key, ())):
+                self.project.flow.owners[result.key] = owner.key
             self.note_entities(node, result)
             return self.scores.observe(node, self.temporal_call(node, result))
         if isinstance(node, ast.Dict):
@@ -811,6 +845,10 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
                     return self.scores.observe(node, owner.items[index])
             index = self.expression(node.slice)
             result = self.value((owner, index))
+            self.project.flow.owners[result.key] = owner.key
+            row = (index.items[0] if index.items else index).key
+            if row in self.elements & self.row_numbers:
+                self.elements |= {result.key}  # X[i], X.iloc[i] or X[i, :]
             self.select(result, owner, index)
             kept = self.labels(node.slice)
             if kept is not None and isinstance(node.slice, (ast.List, ast.Tuple)):
@@ -831,11 +869,14 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
             return self.value()
         if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
             self.loop_depth += 1
+            elements = self.elements
+            if node not in self.frame_lists:
+                self.elements |= self.loop_elements(node.generators)
             try:
                 return self.scores.observe(
                     node, self.value(self.expression(child) for child in ast.iter_child_nodes(node)))
             finally:
-                self.loop_depth -= 1
+                self.loop_depth, self.elements = self.loop_depth - 1, elements
         return self.scores.observe(
             node, self.value(self.expression(child) for child in ast.iter_child_nodes(node)))
 
@@ -867,23 +908,35 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
         package = qualified.rpartition(".")[0]
         if package in LEGACY_MODULES:
             qualified = f"{LEGACY_MODULES[package]}.{qualified.rpartition('.')[2]}"
+        if qualified == "pandas.concat":
+            self.frame_lists.update(node.args[:1])
         args = [self.expression(arg) for arg in node.args]
         keywords = {kw.arg: self.expression(kw.value) for kw in node.keywords}
         if (owner and method in FRAME_CALLBACKS and node.args and isinstance(node.args[0], ast.Lambda)
                 and node.args[0].args.args and not self.keyword_in(node, "axis", (1, "columns"))):
             # df.apply(lambda x: x.fillna(x.median())): x stands for the frame's columns.
             function = node.args[0]
-            saved = self.bindings
-            self.bindings = {**saved, function.args.args[0].arg: owner}
+            saved, elements = self.bindings, self.elements
+            argument = owner
+            if method == "apply" and self.column_name(node.func.value) and (
+                    self.opener(node.func.value) != "groupby"):
+                # Series.apply passes single values, such as the list or image in each row.
+                argument = self.value((owner,))
+                self.elements |= {argument.key}
+            self.bindings = {**saved, function.args.args[0].arg: argument}
             try:
                 args[0] = self.expression(function.body)
             finally:
-                self.bindings = saved
+                self.bindings, self.elements = saved, elements
         self.call_details[node] = (owner, method, qualified, args, keywords)
         parts = [*args, *keywords.values()]
         self.check_groups(node, owner, method, qualified, args, keywords)
         if qualified == "sklearn.model_selection.train_test_split":
-            return self.split(args)
+            result = self.split(args)
+            if any(self.loop_variables & part.lineage for part in parts):
+                self.groups[-1].loop_depth = self.loop_depth
+                self.groups[-1].loops = tuple(self.loop_starts)
+            return result
         if qualified in self.index_splits:
             source = args[0] if args else keywords.get("X")
             return self.split([source]) if source is not None else self.value()
@@ -994,6 +1047,8 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
             if method in FIT_METHODS and source is not None:
                 # A named estimator also retains learned state after the call.
                 retains_state = method != "fit_transform" or not isinstance(node.func.value, ast.Call)
+                if owner.key in self.target_encoders and self.held_out_target(source):
+                    return self.value((source,)) if method == "fit_transform" else owner
                 transformed = self.fit(node, method, source, retains_state=retains_state)
                 if owner.key in self.target_encoders:
                     self.target_fits.update(self.fits.get(transformed.key, ()))
@@ -1070,8 +1125,51 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
                    and not isinstance(kw.value.value, bool) and kw.value.value > limit
                    for kw in node.keywords)
 
+    def loop_elements(self, loops):
+        """The variables of loops over records; frames, columns and groups hold many rows."""
+        found = set()
+        for loop in loops:
+            if isinstance(loop.iter, (ast.List, ast.Tuple)) or (
+                    isinstance(loop.iter, ast.Name) and self.name(loop.iter.id).items):
+                continue
+            parts = list(ast.walk(loop.iter))
+            if any(isinstance(part, ast.Call) and isinstance(part.func, ast.Attribute)
+                   and part.func.attr in MANY_ROWS
+                   or isinstance(part, ast.Attribute) and part.attr in ("T", "columns")
+                   or isinstance(part, ast.Name) and self.opener(part) == "groupby"
+                   for part in parts):
+                continue
+            targets = {self.name(name.id).key for name in ast.walk(loop.target)
+                       if isinstance(name, ast.Name)}
+            self.row_numbers -= targets
+            if isinstance(loop.target, ast.Name) and ast.unparse(loop.iter).startswith("range(len("):
+                self.row_numbers |= targets
+            found |= targets
+        return found
+
+    def one_element(self, source):
+        """True for data made from one record of a loop: imread(path), but not df[column]."""
+        flow = self.project.flow
+        found, seen, pending = False, set(), [source.key]
+        while pending:
+            key = pending.pop()
+            if key in seen:
+                continue
+            seen.add(key)
+            if key in self.elements:
+                found = True
+            elif key in flow.reads:
+                return False  # a table read from one of several files
+            elif key in flow.owners:
+                pending.append(flow.owners[key])
+            else:
+                pending.extend(flow.parents.get(key, ()))
+        return found
+
     def statistic(self, node, statistic, source, parts):
         """A value carrying a cross-row statistic of source, or None if not reported."""
+        if self.elements and self.one_element(source):
+            return None
         # Training rows can still be split again, into fit and validation parts.
         if source.partitions & (SPLIT_PARTITIONS - {"train"}):
             return None
@@ -1113,11 +1211,11 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
             return None
         if method in STATISTICS:
             # Reducing columns within a row does not learn across samples.
-            axis = next((kw.value for kw in node.keywords if kw.arg == "axis"), None)
+            axis = next((kw.value for kw in node.keywords if kw.arg in ("axis", "dim")), None)
             axis_position = 1 if method == "quantile" else 0
             if axis is None and method != "value_counts" and len(node.args) > axis_position:
                 axis = node.args[axis_position]
-            if isinstance(axis, ast.Constant) and axis.value in (1, "columns"):
+            if within_rows(axis):
                 return None
             return f".{method}()"
         if method in AGGREGATORS:
@@ -1132,12 +1230,11 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
     def numpy_statistic(self, node, member, args, keywords, parts):
         """np.mean(X), like X.mean(), unless it reduces each row or a literal."""
         source = args[0] if args else keywords.get("a")
-        axis = keywords.get("axis")
         position = 2 if member.removeprefix("nan") in ("percentile", "quantile") else 1
-        if axis is None and len(args) > position:
-            axis = args[position]
-        if source is None or source.constant or source.items or (
-                axis is not None and axis.constant in ((1,), (-1,))):
+        axis = next((kw.value for kw in node.keywords if kw.arg == "axis"), None)
+        if axis is None and len(node.args) > position:
+            axis = node.args[position]
+        if source is None or source.constant or source.items or within_rows(axis):
             return None
         return self.statistic(node, f"np.{member}()", source, parts)
 
@@ -1210,6 +1307,7 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
         identity = self.model_identity(node, owner)
         if getattr(node.func, "attr", "") != "fit_predict" and result.key != identity:
             self.same_models[result.key] = identity
+        self.decide_held(source, parts)
         self.note_training((identity, result.key), source, keywords, parts)
         if source is not None:
             pure_test = "test" in source.partitions and not source.partitions & {"train", "validation"}
@@ -1233,6 +1331,11 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
     def report_test_statistics(self, parts):
         for part in parts:
             self.diagnostics.update(part.test_statistics)
+
+    def held_out_target(self, value):
+        """True for y_test: labels encoded on their own teach the features nothing."""
+        held_out = value.lineage & self.held_out.keys()
+        return bool(held_out) and held_out <= self.target_parts
 
     def held_out_groups(self, value):
         return {self.held_out[key] for key in value.lineage if key in self.held_out}
@@ -1285,7 +1388,10 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
             self.record_event(self.groups[group_id], node, min(models) if models else None)
 
     def record_event(self, group, node, identity):
-        in_loop = self.loop_depth > 0
+        # A new split in each round of a loop is not evaluated repeatedly by that loop.
+        inside = tuple(self.loop_starts[:len(group.loops)]) == group.loops
+        outer = group.loop_depth if inside else 0
+        in_loop = self.loop_depth > outer
         site = self.location(node, "PG006", "")
         if self.frames:
             # Report where the repetition is visible: the outermost call, or the
@@ -1294,7 +1400,7 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
             positions.append((site, self.loop_depth))
             site = positions[0][0]
             if in_loop:
-                site = next(position for position, depth in positions if depth > 0)
+                site = next(position for position, depth in positions if depth > outer)
         group.events.append((site, self.evaluated_model(group, identity), in_loop))
 
     def fit(self, node, method, source, *, retains_state=False):
@@ -1316,6 +1422,7 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
         return transformed
 
     def check_cross_validation(self, features):
+        self.decide_held(features)
         if features is not None:
             self.diagnostics.update(
                 self.cv_findings[key] for key in features.lineage if key in self.cv_findings
@@ -1327,7 +1434,10 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
             self.check_statistics(features)
 
     def split(self, args):
-        self.temporal_features(*args[:2])
+        future = self.later_rows(args[0]) if len(args) == 1 else []
+        if len(args) > 1:
+            self.temporal_features(*args[:2])
+            self.decide_held(args[0], args)
         items = []
         nested = any(source.partitions & {"train", "validation"} for source in args)
         held_out = "validation" if nested else "test"
@@ -1359,7 +1469,13 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
                     group.train_roots.add(part.key)
                 if partition == held_out:
                     self.held_out[part.key] = len(self.groups) - 1
+                if target_only:
+                    self.target_parts.add(part.key)
                 items.append(part)
+        if len(args) == 1 and self.held_findings:
+            items = self.divide_held(args[0], items)
+        if future:
+            items = self.hold_findings(items, future)
         return self.value(items, items=items)
 
     def finish(self):
@@ -1378,6 +1494,7 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
                 self.project.budget = INLINE_BUDGET
                 self.cell = function.cell
                 self.analyze_body(function.node)
+        self.finish_temporal()
         self.diagnostics.update(self.scores.finish())
         repeated, single = [], False
         for group in self.groups:

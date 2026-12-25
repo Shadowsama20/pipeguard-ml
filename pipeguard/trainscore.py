@@ -98,6 +98,9 @@ class Model:
     site: object = None
     # Trained on, or received as, a parameter of a function that is never called.
     unknown_origin: bool = False
+    # The containers it was taken from, and literal keys such as "a" in models["a"].
+    containers: set = field(default_factory=set)
+    labels: set = field(default_factory=set)
 
 
 @dataclass(frozen=True)
@@ -127,6 +130,7 @@ class TrainingScores:
         self.classes = {}  # constructor result -> (module, class name)
         self.extra = {}  # value -> further lineage, for calls that do not keep it
         self.self_checked = set()  # models with out-of-bag scores
+        self.iterated = {}  # loop variable -> what the iterated value was made from
         self.holds = {}  # container value -> keys of the values in it
         self.escaped = set()  # values that code outside this analysis may evaluate
         self.predictions = {}
@@ -276,6 +280,30 @@ class TrainingScores:
             pending.extend(self.extra[key] for key in new & self.extra.keys())
         return seen
 
+    def roots_of(self, value):
+        return {self.root(key) for key in value.lineage}
+
+    def item_label(self, node):
+        """The literal key of models["a"], or None if another name may give the same item."""
+        if isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Constant):
+            return node.slice.value
+        return None
+
+    def note_container(self, record, node, owner):
+        """Remember where a trained model was taken from: a loop over models, or models[name]."""
+        record.containers |= self.iterated.get(self.root(owner.key), set())
+        if isinstance(node, ast.Subscript) and node.value in self.observed:
+            record.containers.add(self.root(self.observed[node.value].key))
+            record.labels.add(self.item_label(node))
+
+    def evaluate_item(self, node, owner, rows):
+        """best = models[name]; best.score(X_test, y_test) may evaluate any model in models."""
+        label, sources = self.item_label(node), self.roots_of(owner)
+        for record in self.models:
+            apart = label is not None and record.labels and not record.labels & {label, None}
+            if record.containers & sources and not apart and not self.on_training_rows(record, rows):
+                record.held_out = True
+
     def escape(self, value):
         if value is not None:
             self.escaped.add(self.root(value.key))
@@ -305,6 +333,7 @@ class TrainingScores:
             record = Model(set(), set(), self.analyzer.defining)
             self.models.append(record)
         record.keys |= {self.root(owner.key), self.root(result.key)}
+        self.note_container(record, node.func.value, owner)
         record.names |= {name.id for name in ast.walk(node.func.value) if isinstance(name, ast.Name)}
         record.classes |= predictors
         record.lineage |= source.lineage
@@ -343,6 +372,7 @@ class TrainingScores:
         if record is None:
             # A model reached through a container, such as models["a"].score(X_test, y_test).
             self.escaped |= self.holds.get(owner.key, set())
+            self.evaluate_item(node.func.value, owner, self.node_rows(features))
         else:
             record.names |= {name.id for name in ast.walk(node.func.value) if isinstance(name, ast.Name)}
         training = record is not None and self.on_training_rows(record, self.node_rows(features))
@@ -551,10 +581,11 @@ class TrainingScores:
             return
         self.escaped |= self.holds.get(value.key, set())
         ancestry = self.ancestry(value)
-        if ancestry & self.classes.keys():
-            for name in ast.walk(target):
-                if isinstance(name, ast.Name):
-                    key = self.root(self.analyzer.name(name.id).key)
+        for name in ast.walk(target):
+            if isinstance(name, ast.Name):
+                key = self.root(self.analyzer.name(name.id).key)
+                self.iterated.setdefault(key, set()).update(self.roots_of(value))
+                if ancestry & self.classes.keys():
                     self.extra[key] = self.extra.get(key, frozenset()) | ancestry
 
     def assigned(self, target, original, updated, value):

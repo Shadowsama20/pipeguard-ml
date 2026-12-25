@@ -26,6 +26,8 @@ class FittedState:
 class Flow:
     """How values were built, shared by the analyzers of one scan."""
     parents: dict = field(default_factory=dict)
+    # The data a subscript or method was applied to: df in df[column] or df.groupby(column).
+    owners: dict = field(default_factory=dict)
     # Modules and literals identify no rows. A file read starts new ones, whatever
     # variables named the file.
     rowless: set = field(default_factory=set)
