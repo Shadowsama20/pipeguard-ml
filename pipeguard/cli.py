@@ -209,7 +209,8 @@ def main(argv=None):
     parser.add_argument("--hints", action="store_true", help="suggest a fix under each finding")
     rewrite = parser.add_mutually_exclusive_group()
     rewrite.add_argument("--fix", action="store_true",
-                         help="rewrite .py files where the fix is proven safe")
+                         help="rewrite .py files in the few simple cases that can be checked "
+                              "(experimental; review --diff first)")
     rewrite.add_argument("--diff", action="store_true",
                          help="print the changes --fix would make, without writing them")
     options = parser.parse_args(argv)
