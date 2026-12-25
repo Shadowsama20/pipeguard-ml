@@ -323,7 +323,7 @@ class Frameworks:
             owner = replace(owner, qualified="")
         if owner.qualified:
             return None
-        if owner.lineage & self.expressions:
+        if self.expressions and owner.lineage & self.expressions:
             if isinstance(node.func.value, ast.Attribute) and node.func.value.attr in ROW_NAMESPACES:
                 return replace(self.value([owner, *parts]), statistics=owner.statistics)
             name = self.statistic_name(node, owner, method)
@@ -332,7 +332,7 @@ class Frameworks:
         if method == "qcut" or (method == "fill_null" and self.keyword_in(
                 node, "strategy", LEARNED_FILLS)):
             return self.expression_statistic(node, f".{method}()", owner, parts)
-        if method in POLARS_CONTEXTS and any(part.lineage & self.expressions for part in parts):
+        if self.expressions and method in POLARS_CONTEXTS and any(part.lineage & self.expressions for part in parts):
             return self.polars_context(owner, method, parts)
         if method == "join" and args and not owner.partitions - {"train"}:
             joined = [self.grouped_statistics[key] for key in args[0].lineage

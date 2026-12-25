@@ -2,6 +2,7 @@
 
 import argparse
 import contextlib
+import gc
 import json
 import os
 from pathlib import Path
@@ -119,6 +120,24 @@ def directory_files(path, onerror):
                     yield file
 
 
+@contextlib.contextmanager
+def collector_paused():
+    """Search for reference cycles after a file, not during it.
+
+    An analysis keeps nearly all its objects until the end, so looking for garbage
+    among them again and again took a third of the time.
+    """
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        yield
+    finally:
+        if enabled:
+            gc.enable()
+            gc.collect(0)
+
+
+@collector_paused()
 def scan(path, index_splits=(), source=None):
     """Findings and errors for a file, or for new source text of a .py file."""
     analyzer = Analyzer(index_splits, path=path)
@@ -154,6 +173,10 @@ def scan(path, index_splits=(), source=None):
                 errors.append(f"{prefix}: too deeply nested to analyze")
                 complete = False
                 break
+            except MemoryError:
+                errors.append(f"{prefix}: too large to analyze")
+                complete = False
+                break
     except (OSError, ValueError, SyntaxError) as error:
         errors.append(f"{path}: {error}")
         complete = False
@@ -164,6 +187,9 @@ def scan(path, index_splits=(), source=None):
         except RecursionError:
             # Bodies never called are only analyzed here.
             errors.append(f"{path}: too deeply nested to analyze")
+        except MemoryError:
+            errors.append(f"{path}: too large to analyze")
+
     def suppressed(diagnostic):
         # Findings in imported modules follow the comments in those modules.
         lines = (analyzer.project.suppressions.get(diagnostic.path, {})

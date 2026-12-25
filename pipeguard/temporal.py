@@ -73,10 +73,25 @@ ROWS = object()  # an index that selects rows, not columns
 
 
 def same_column(first, second):
-    def pattern(name):
-        return ".*".join(map(re.escape, name.split(WILDCARD)))
-    return (first == second or WILDCARD in first and re.fullmatch(pattern(first), second) is not None
-            or WILDCARD in second and re.fullmatch(pattern(second), first) is not None)
+    return (first == second or WILDCARD in first and covers(first, second)
+            or WILDCARD in second and covers(second, first))
+
+
+def covers(pattern, name):
+    """Whether a name with unknown parts can stand for another name.
+
+    A regular expression takes exponential time for a name such as f"{a}_{b}_{c}_{d}".
+    """
+    start, *middle, end = pattern.split(WILDCARD)
+    position, limit = len(start), len(name) - len(end)
+    if position > limit or not (name.startswith(start) and name.endswith(end)):
+        return False
+    for part in middle:
+        found = name.find(part, position, limit)
+        if found < 0:
+            return False
+        position = found + len(part)
+    return True
 
 
 def keyword(node, name):

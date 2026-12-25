@@ -1,6 +1,7 @@
 """Track common data preparation operations without executing user code."""
 
 import ast
+from collections import deque
 from dataclasses import dataclass, field, replace
 from itertools import count
 import io
@@ -95,10 +96,16 @@ EXTERNAL_PACKAGES = {
     "catboost", "imblearn", "keras", "lightgbm", "numpy", "pandas", "scipy", "sklearn",
     "tensorflow", "torch", "xgboost",
 } | PACKAGES
+# Keys in the stored lineages of at least LARGE_LINEAGE keys: at most a few hundred MB.
+LARGE_LINEAGE = 1_000
+MAX_STORED_LINEAGE = 4_000_000
 PROJECT_MARKERS = ("pyproject.toml", "setup.py", "setup.cfg", ".git")
 MAX_PARENT_SEARCH = 5
 SUPPRESSION = re.compile(r"#\s*pipeguard:\s*ignore(?:\[([A-Za-z0-9,\s]*)\])?")
 RULE_CODE = re.compile(r"PG\d{3}")
+
+
+EMPTY = frozenset()
 
 
 @dataclass(frozen=True, order=True)
@@ -129,6 +136,77 @@ class Value:
     pieces: tuple["Value", ...] = ()
     # A literal value, as (value,), when known; used for flags such as fit=True.
     constant: tuple = ()
+
+    @classmethod
+    def derived(cls, parts, lineages, fields):
+        """A value whose lineage is its own key and that of its parts, found when needed.
+
+        Most values are never asked for it, and storing it in all of them takes memory
+        that grows with the square of the length of a file.
+        """
+        value = object.__new__(cls)
+        value.__dict__.update(fields, parts=parts, lineages=lineages, visited=False)
+        return value
+
+    def __getattr__(self, name):
+        # Only called for attributes that are not set: the lineage of a derived value.
+        if name != "lineage" or "parts" not in self.__dict__:
+            raise AttributeError(name)
+        return self.lineages.store(self, self.collect(True))
+
+    def collect(self, keep):
+        """The lineage, from the closest ancestors that have one.
+
+        With keep, ancestors that an earlier search already passed store theirs.
+        """
+        found, seen, pending, known = {self.key}, set(), list(self.parts), []
+        while pending:
+            value = pending.pop()
+            if id(value) in seen:
+                continue
+            seen.add(id(value))
+            state = value.__dict__
+            if "lineage" in state:
+                known.append(state["lineage"])
+            elif state["visited"] and keep:
+                # Reached before, so likely again: from now on it ends the search.
+                known.append(value.lineages.store(value, value.collect(False)))
+            else:
+                state["visited"] = True
+                found.add(value.key)
+                pending.extend(value.parts)
+        if not known:
+            return frozenset(found)
+        return max(known, key=len).union(found, *known)
+
+
+class Lineages:
+    """The stored lineages of derived values. The oldest can be found again if dropped."""
+
+    def __init__(self):
+        self.large = deque()
+        self.size = 0
+
+    def store(self, value, lineage):
+        value.__dict__["lineage"] = lineage
+        if len(lineage) >= LARGE_LINEAGE:
+            self.large.append(value)
+            self.size += len(lineage)
+            while self.size > MAX_STORED_LINEAGE and len(self.large) > 1:
+                self.size -= len(self.large.popleft().__dict__.pop("lineage"))
+        return lineage
+
+
+def merged(own, sets):
+    """The union as a frozenset, without a copy when one of them holds all the others."""
+    if own:
+        sets.append(frozenset(own))
+    sets = [found for found in sets if found]
+    if not sets:
+        return EMPTY
+    largest = max(sets, key=len)
+    others = [found for found in sets if found is not largest and not found <= largest]
+    return largest.union(*others) if others else largest
 
 
 @dataclass
@@ -205,6 +283,7 @@ class Project:
 
     def __init__(self, index_splits=()):
         self.keys = count()
+        self.lineages = Lineages()
         self.flow = Flow()
         self.index_splits = frozenset(index_splits)
         self.modules: dict[Path, "Analyzer | None"] = {}
@@ -355,18 +434,17 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
         parts = tuple(parts)
         key = next(self.next_key)
         self.record_value(key, parts, qualified, constant)
-        return Value(
-            key,
-            frozenset({key}).union(*(part.lineage for part in parts)),
-            frozenset(statistics).union(*(part.statistics for part in parts)),
-            frozenset(partitions).union(*(part.partitions for part in parts)),
-            qualified,
-            preprocessor,
-            tuple(items),
-            frozenset(test_statistics).union(*(part.test_statistics for part in parts)),
-            tuple(pieces),
-            constant,
-        )
+        return Value.derived(parts, self.project.lineages, {
+            "key": key,
+            "statistics": merged(statistics, [part.statistics for part in parts]),
+            "partitions": merged(partitions, [part.partitions for part in parts]),
+            "qualified": qualified,
+            "preprocessor": preprocessor,
+            "items": tuple(items),
+            "test_statistics": merged(test_statistics, [part.test_statistics for part in parts]),
+            "pieces": tuple(pieces),
+            "constant": constant,
+        })
 
     def location(self, node, code, message):
         file = self.context_file()
@@ -768,11 +846,11 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
             original = self.changed_object(target)
             if original is not None:
                 column = self.column_name(target)
-                if column is not None:
+                if column is not None and self.target_fits:
                     # Only what this value adds: the frame's own lineage already holds
                     # fits written to other columns.
-                    for key in value.lineage - original.lineage:
-                        if self.fits.get(key, set()) & self.target_fits:
+                    for key in (value.lineage & self.fits.keys()) - original.lineage:
+                        if self.fits[key] & self.target_fits:
                             self.column_fits[key] = column
                 frame, value = self.temporal_assignment(target, original, value)
                 # Column assignment keeps the rows, so concatenated pieces survive.
@@ -1119,7 +1197,7 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
             diagnostic = self.location(
                 node, "PG003", f"{statistic} contributes a statistic computed before the split"
             )
-            self.learned_from[diagnostic] = source.lineage
+            self.learned_from[diagnostic] = source
             result = self.value((source, *parts), statistics=(diagnostic,))
             self.record_statistic(result, source, statistic, diagnostic)
             return result
@@ -1303,7 +1381,7 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
         changed = True
         while changed:
             changed = False
-            for group in self.groups:
+            for group in reversed(self.groups):  # a nested split comes after its outer one
                 if lineage & group.roots and not group.sources <= lineage:
                     lineage |= group.sources
                     changed = True

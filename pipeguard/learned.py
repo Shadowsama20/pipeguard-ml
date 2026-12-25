@@ -10,6 +10,8 @@ FROZEN = "sklearn.frozen.FrozenEstimator"
 # Calls on or with a fitted estimator that do not read what it learned.
 REPLACE_STATE = {"fit", "fit_transform"}
 KEEP_STATE = {"fit", "fit_transform", "partial_fit", "get_params", "set_params"}
+# A search this long takes over a gigabyte: thousands of statistics on one frame.
+MAX_STEPS = 5_000_000
 IGNORE_STATE = {"print", "display", "repr", "type"}
 
 
@@ -72,7 +74,7 @@ class LearnedMixin:
 
     def record_value(self, key, parts, qualified, constant):
         flow = self.project.flow
-        flow.parents[key] = tuple(part.key for part in parts)
+        flow.parents[key] = tuple([part.key for part in parts])
         if qualified or constant:
             flow.rowless.add(key)
         if flow.states:
@@ -234,6 +236,8 @@ class LearnedMixin:
             if step in seen or step in flow.finished or key in flow.records:
                 continue
             seen.add(step)
+            if len(seen) > MAX_STEPS:
+                raise MemoryError
             if key in flow.statistics and key not in flow.reported:
                 found.add(key)
             labels, single = flow.selected.get(key, (None, False))
