@@ -290,6 +290,30 @@ class NumpyStatisticTests(unittest.TestCase):
                 self.assertEqual(self.codes(expression), {"PG003"})
 
 
+class SplitInLoopTests(unittest.TestCase):
+    MODEL = "    model = Ridge(a).fit(X_train, y_train)\n    print(model.score(X_test, y_test))\n"
+    PARTS = "    X_train, X_test, y_train, y_test = "
+
+    def codes(self, source):
+        return {code for _, code in findings(SPLIT + source)}
+
+    def test_new_held_out_rows_in_each_round(self):
+        for loop in ("for city in cities:\n    part = df[df.city == city]\n"
+                     f"{self.PARTS}split(part[cols], part.y)\n",
+                     f"for seed in range(5):\n{self.PARTS}split(X, y, random_state=seed)\n"):
+            with self.subTest(loop):
+                self.assertEqual(self.codes(loop + self.MODEL), set())
+
+    def test_repeated_use_of_the_same_rows(self):
+        seeded = f"for a in alphas:\n{self.PARTS}split(X, y, random_state=0)\n"
+        varying = f"for seed in range(5):\n{self.PARTS}split(X, y, random_state=seed)\n"
+        inner = "    for a in alphas:\n" + textwrap.indent(self.MODEL, "    ")
+        for source in (seeded + self.MODEL, varying + inner,
+                       varying + "for a in alphas:\n" + self.MODEL):
+            with self.subTest(source):
+                self.assertEqual(self.codes(source), {"PG006"})
+
+
 class RecordStatisticTests(unittest.TestCase):
     """A statistic of one image, signal or list describes one row of the data built from it."""
 

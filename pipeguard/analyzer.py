@@ -149,6 +149,9 @@ class Group:
     origin: object = None
     # Held-out rows carved from training data: repeated use there is model selection.
     validation: bool = False
+    # Loops around the split that give it other data or another seed each time.
+    loop_depth: int = 0
+    loops: tuple = ()
 
     @property
     def swapped(self):
@@ -341,6 +344,7 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
         self.loop_depth = 0
         # Loop variables standing for one record, such as one image, of the data built.
         self.elements: frozenset[int] = frozenset()
+        self.loop_variables: frozenset[int] = frozenset()
         self.row_numbers: set[int] = set()  # i in "for i in range(len(X))"
         self.frame_lists: set[ast.AST] = set()
         self.next_key = self.project.keys
@@ -540,7 +544,7 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
         self.expression(node)
 
     def visit_For(self, node):
-        depth, elements = self.loop_depth, self.elements
+        depth, elements, variables = self.loop_depth, self.elements, self.loop_variables
         self.loop_depth += 1
         self.enter_loop(node)
         try:
@@ -553,10 +557,12 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
                 self.loop_depth = depth
             elif not isinstance(node, ast.While):
                 self.elements |= self.loop_elements([node])
+                self.loop_variables |= {self.name(name.id).key for name in ast.walk(node.target)
+                                        if isinstance(name, ast.Name)}
             self.visit_block(node.body)
             self.visit_block(node.orelse)
         finally:
-            self.loop_depth, self.elements = depth, elements
+            self.loop_depth, self.elements, self.loop_variables = depth, elements, variables
             self.leave_loop()
             if self.frames:
                 self.frames[-1].terminated = False  # the loop may not run
@@ -926,7 +932,11 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
         parts = [*args, *keywords.values()]
         self.check_groups(node, owner, method, qualified, args, keywords)
         if qualified == "sklearn.model_selection.train_test_split":
-            return self.split(args)
+            result = self.split(args)
+            if any(self.loop_variables & part.lineage for part in parts):
+                self.groups[-1].loop_depth = self.loop_depth
+                self.groups[-1].loops = tuple(self.loop_starts)
+            return result
         if qualified in self.index_splits:
             source = args[0] if args else keywords.get("X")
             return self.split([source]) if source is not None else self.value()
@@ -1378,7 +1388,10 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
             self.record_event(self.groups[group_id], node, min(models) if models else None)
 
     def record_event(self, group, node, identity):
-        in_loop = self.loop_depth > 0
+        # A new split in each round of a loop is not evaluated repeatedly by that loop.
+        inside = tuple(self.loop_starts[:len(group.loops)]) == group.loops
+        outer = group.loop_depth if inside else 0
+        in_loop = self.loop_depth > outer
         site = self.location(node, "PG006", "")
         if self.frames:
             # Report where the repetition is visible: the outermost call, or the
@@ -1387,7 +1400,7 @@ class Analyzer(Frameworks, TemporalRules, GroupLeakage, ClassAnalysis, LearnedMi
             positions.append((site, self.loop_depth))
             site = positions[0][0]
             if in_loop:
-                site = next(position for position, depth in positions if depth > 0)
+                site = next(position for position, depth in positions if depth > outer)
         group.events.append((site, self.evaluated_model(group, identity), in_loop))
 
     def fit(self, node, method, source, *, retains_state=False):
